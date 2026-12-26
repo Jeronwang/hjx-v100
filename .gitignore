@@ -1,0 +1,7 @@
+bin/
+work/
+*.bin
+*.flh
+*.zip
+__pycache__/
+*.pyc
