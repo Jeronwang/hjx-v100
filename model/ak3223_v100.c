@@ -19,7 +19,10 @@
  *      （镜像 0x20 起是异常向量表，0x24 是 reset 分支）。
  */
 #include "qemu/osdep.h"
+#include <unistd.h>
 #include <sys/stat.h>
+
+static uint64_t ak_nand_pages, ak_nand_bytes;  /* NAND 读计数：pages=页数 bytes=字节数 */
 #ifndef _WIN32
 #include <sys/mman.h>   /* 仅诊断窗口用；MinGW 没有这个头，Windows 版跳过该诊断 */
 #endif
@@ -176,6 +179,10 @@ static void ak_fb_track_page(uint64_t v)
     }
 }
 
+/* 性能测量：HJX_SHOTSTAT=1 时累计"快照/落盘"耗时，进程退出打印 */
+static int64_t ak_shot_t_snap, ak_shot_t_write;
+static int ak_shot_n;
+
 static void ak_fb_snapshot(uint8_t *dst)
 {
     /* 两个帧缓冲页：一页是"完整画面"，另一页只画了增量（状态栏/局部层）。
@@ -216,6 +223,18 @@ static unsigned ak_ticks_now(void);   /* 定义在 INTC 段，供键盘注入取
  *  key PIN   —— 按一下指定引脚（约 20 个节拍）
  *  shot      —— 立刻把帧缓冲落盘到 HJX_CTLOUT/now.raw
  * 每条命令执行后自动 put_shot 一次，并写 HJX_CTLOUT/now.ok，供外部脚本轮询。 */
+/* 诊断辅助：当前 PC/LR（HJX_TSTRACE 用，只读寄存器，不改任何硬件语义） */
+static unsigned ak_cur_pc(void)
+{
+    if (!first_cpu) return 0u;
+    return (unsigned)((CPUARMState *)cpu_env(first_cpu))->regs[15];
+}
+static unsigned ak_cur_lr(void)
+{
+    if (!first_cpu) return 0u;
+    return (unsigned)((CPUARMState *)cpu_env(first_cpu))->regs[14];
+}
+
 static int ak_ctl_pen_ticks = 0;
 static unsigned ak_ctl_keypin = 0xffffffffu;
 static int ak_ctl_key_ticks = 0;
@@ -232,6 +251,7 @@ static int ak_ctl_dtot = 0, ak_ctl_ddone = 0;
  * 就不再伪造笔按下，避免自动点按把界面点乱。 */
 static int ak_ts_suppress;
 static uint32_t ak_cpu_pc(void);      /* 定义在 INTC 段 */
+static unsigned ak_ram8(uint32_t a);  /* 诊断用：读 guest 内存一字节 */
 
 /* GPIO 有外部引脚语义：+0x10C 是引脚状态字，固件在 bit19 上空转等“就绪”。
  * 真机该位由板上外接芯片保持为 1，这里按引脚输入建模（不是改返回值语义造假）。 */
@@ -258,6 +278,7 @@ static unsigned g_ak_row_last;
 static int ak_mkey_hold = 0, ak_mkey_consumed = 0;
 static unsigned ak_mkey_gone_at = 0;
 static int ak_ctl_mkey = -1, ak_ctl_mkey_ticks = 0, ak_ctl_mkey_t0 = 0;
+static int ak_ctl_mkey_down = 0;   /* 1=真按住（mkeydown/mkeyup），0=一次性脉冲 */
 #define ak_row_last g_ak_row_last
 static uint32_t ak_rtc_epoch = 315532800;   /* 1980-01-01，可运行时改 */
 static int ak_rtc_bcd;
@@ -328,8 +349,35 @@ static void ak_gpio_log(const char *op, hwaddr off, uint64_t val, unsigned size)
 }
 
 static unsigned long long ak_hphase;
+static FILE *ak_pin_fp;
+/* USB 线是否插在电脑上（ctl usb 1/0）：真机上就是 VBUS/D+ 检测脚 bank0 +0x00C bit11 的电平 */
+static int ak_usb_conn;
+static unsigned long long ak_pin11_hits;
 static uint64_t ak_gpio_read(void *opaque, hwaddr off, unsigned size)
 {
+    {
+        CPUState *cs1 = qemu_get_cpu(0);
+        if (cs1 && ak_cpu_pc() == 0x3015bb28 &&
+            ((uint32_t)((CPUARMState *)cpu_env(cs1))->regs[1] & 0xffffu) == 11u)
+            ak_pin11_hits++;
+    }
+    {
+        CPUState *cs0 = qemu_get_cpu(0);
+        unsigned pc0 = cs0 ? (unsigned)ak_cpu_pc() : 0;
+        if (pc0 == 0x3015bb28 || pc0 == 0x3015bb38) {
+            if (!ak_pin_fp) {
+                const char *pf = getenv("HJX_PINLOG");
+                if (pf && *pf) ak_pin_fp = fopen(pf, "w");
+                if (!ak_pin_fp) ak_pin_fp = fopen("/dev/null", "w");
+            }
+            if (ak_pin_fp) {
+                uint32_t pin = cs0 ? (uint32_t)((CPUARMState *)cpu_env(cs0))->regs[1] : 0xffffffff;
+                if (pin == 11) ak_pin11_hits++;
+                fprintf(ak_pin_fp, "%u %08x\n", pin, (unsigned)(off & 0xfff));
+                fflush(ak_pin_fp);
+            }
+        }
+    }
     uint64_t v = ak_reg_read(opaque, off, size);
     /* 按键/滚轮引脚（+0x10C bit10..15，低有效）的空闲态必须是"松开=1"。
      * 这里是所有 +0x10C 处理的入口，先给默认值，后面的按键注入再 &= ~ 拉低有效。
@@ -362,6 +410,7 @@ static uint64_t ak_gpio_read(void *opaque, hwaddr off, unsigned size)
             if (ms && *ms && nowms >= strtoul(ms, NULL, 0)) hi = 0;
         }
         if (hi) v |= (1u << 10);
+        if (ak_usb_conn) v |= (1u << 11);   /* USB 线插在电脑上：检测脚为高 */
     }
     {   /* 引脚 0x0B（bank0 bit11）：0x30069650 这个取引脚函数在 0x3009D538 处是“等到它变高才继续”，
          * 即真机上该脚在启动过程中必为高（否则任何机器都起不来）→ 按板级引脚输入默认置高。
@@ -434,11 +483,28 @@ static uint64_t ak_gpio_read(void *opaque, hwaddr off, unsigned size)
          * 读走后再保持 2 拍再松，避免同一次按键被连续识别成多次。 */
         if (!ak_mkey_hold) { const char *h = ak_env("HJX_MKHOLD");
             ak_mkey_hold = (h && *h) ? atoi(h) : 300; }   /* 单位：节拍(10ms)，即最长按住 3s */
-        if (ak_ctl_mkey >= 0 && ak_ctl_mkey < 6 && ak_ctl_mkey_t0) {
+        if (ak_ctl_mkey >= 0 && ak_ctl_mkey < 6 && (ak_ctl_mkey_t0 || ak_ctl_mkey_down)) {
             static const uint8_t mr[6] = {0x7, 0x8, 0x7, 0x8, 0x7, 0x8};
             static const uint8_t mc[6] = {0x4, 0x4, 0x5, 0x5, 0x6, 0x6};
             unsigned now = ak_ticks_now();
             int row = mr[ak_ctl_mkey], col = mc[ak_ctl_mkey];
+            /* 真按住语义：引脚（矩阵行-列）一直保持按下，由固件自己的连按逻辑产生重复，
+             * 前端不再自己编节奏。松手由 mkeyup 负责。 */
+            if (ak_ctl_mkey_down) {
+                if (g_ak_row_last & (1u << row)) {
+                    v |= (1u << col);
+                    if (!ak_mkey_consumed) {
+                        ak_mkey_consumed = 1;
+                        if (ak_env("HJX_MKEYTRACE"))
+                            fprintf(stderr, "[mkeyhold] key=%d row=%d col=%d out10=%08x pc=%08x\n",
+                                    ak_ctl_mkey, row, col, (unsigned)g_ak_row_last,
+                                    (unsigned)ak_cpu_pc());
+                    }
+                } else {
+                    v &= ~(1u << col);
+                }
+                goto mkey_done;
+            }
             int single = ((g_ak_row_last & 0x180u) == 0x80u ||
                           (g_ak_row_last & 0x180u) == 0x100u);
             if (ak_mkey_consumed && now >= ak_mkey_gone_at) {
@@ -462,6 +528,7 @@ static uint64_t ak_gpio_read(void *opaque, hwaddr off, unsigned size)
                 ak_ctl_mkey = -1; ak_ctl_mkey_t0 = 0; ak_mkey_consumed = 0;   /* 超时 */
                 v &= ~(1u << col);
             }
+mkey_done: ;
         }
     }
     /* ---- 按键引脚注入（bank1 +0x10C，低有效）----
@@ -496,8 +563,8 @@ static uint64_t ak_gpio_read(void *opaque, hwaddr off, unsigned size)
             if (val < 0) val = 0;
             if (val > 0xffff) val = 0xffff;
             if (ak_env("HJX_TSTRACE"))
-                fprintf(stderr, "[tsv] %03x(ctl raw) sx=%d sy=%d raw=%d\n",
-                        (unsigned)(off & 0xfff), ak_ts_tx, ak_ts_ty, val);
+                fprintf(stderr, "[tsv] pc=%08x lr=%08x %03x(ctl raw) sx=%d sy=%d raw=%d\n",
+                        ak_cur_pc(), ak_cur_lr(), (unsigned)(off & 0xfff), ak_ts_tx, ak_ts_ty, val);
             v = (uint32_t)((val & 0xffff) | ((val & 0xffff) << 16));
         } else if (t && *t) {
             static int tx = -1, ty = -1, auto_mode = -1;
@@ -515,7 +582,7 @@ static uint64_t ak_gpio_read(void *opaque, hwaddr off, unsigned size)
             } else if (tx < 0) sscanf(t, "%d,%d", &tx, &ty);
             int val = ((off & 0xfff) == 0x50) ? tx : ty;
             if (ak_env("HJX_TSTRACE"))
-                fprintf(stderr, "[tsv] %03x tx=%d ty=%d\n", (unsigned)(off & 0xfff), tx, ty);
+                fprintf(stderr, "[tsv] pc=%08x lr=%08x %03x tx=%d ty=%d\n", ak_cur_pc(), ak_cur_lr(), (unsigned)(off & 0xfff), tx, ty);
             v = (uint32_t)((val & 0xffff) | ((val & 0xffff) << 16));
         } else {
             /* 没有 HJX_TOUCH 时，若笔正被按下（ctl 的 pen/tap 或 TSPEN 脉冲），
@@ -537,7 +604,7 @@ static uint64_t ak_gpio_read(void *opaque, hwaddr off, unsigned size)
                     }
                 }
                 if (ak_env("HJX_TSTRACE"))
-                    fprintf(stderr, "[tsv] %03x(ctl) tx=%d ty=%d\n", (unsigned)(off & 0xfff), ak_ts_tx, ak_ts_ty);
+                    fprintf(stderr, "[tsv] pc=%08x lr=%08x %03x(ctl) tx=%d ty=%d\n", ak_cur_pc(), ak_cur_lr(), (unsigned)(off & 0xfff), ak_ts_tx, ak_ts_ty);
                 v = (uint32_t)((val & 0xffff) | ((val & 0xffff) << 16));
             }
         }
@@ -895,7 +962,47 @@ static void ak_wkey_inject(void)
 static int ak_in_harness;
 static unsigned long long ak_hphase;
 static QEMUTimer *ak_harness_timer;
+
+/* ---- 板级：键盘灯（按键灯）控制器模型 ----
+ * 事实（p60/p61/p62/p63 实测）：固件里只有一路可控灯 —— bank1 输出 +0x100 的 bit18
+ * （引脚 0x32 = 屏背光），且它在电池态/充电态/按键期间始终保持高电平，从不到时熄灭；
+ * GPIO 与 LCD 的全量写日志里也不存在第二条"灯"通道。固件的设置菜单里确有
+ * "按键灯光："这一项（字符串在 0x30246cfc），但它不驱动任何可观测引脚。
+ * 结论：真机"按一下亮几秒就灭"是**板上的硬件定时**做的（键盘灯控制器），不是固件 GPIO。
+ * 所以这里按硬件语义补一个最小控制器：任意按键/触屏输入 → 灯亮 HJX_KEYLIGHT_MS 毫秒 → 自动灭。
+ * 它只模拟板级行为，不改固件、不改固件可见的任何寄存器。 */
+static int64_t ak_light_until_ms;
+static int ak_light_state = -1;      /* -1=未初始化，0=灭，1=亮 */
+static int ak_light_ms = 5000;
+
+static void ak_light_touch(void)
+{
+    const char *m = ak_env("HJX_KEYLIGHT_MS");
+    if (m && *m) ak_light_ms = atoi(m);
+    if (ak_light_ms < 0) ak_light_ms = 0;
+    ak_light_until_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + ak_light_ms;
+}
+
+/* 状态变化时把灯态写到 HJX_CTLOUT/keylight.state（给前端读，只读文件，不碰固件） */
+static void ak_light_poll(void)
+{
+    const char *od = ak_env("HJX_CTLOUT");
+    int on = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) < ak_light_until_ms;
+    if (on == ak_light_state) return;
+    ak_light_state = on;
+    if (od && *od) {
+        char path[512];
+        FILE *f;
+        snprintf(path, sizeof(path), "%s/keylight.state", od);
+        f = fopen(path, "w");
+        if (f) { fputs(on ? "1\n" : "0\n", f); fclose(f); }
+    }
+}
 #define AKHT (ak_in_harness ? ak_hphase : ak_intc.ticks)
+
+/* 提前声明：ctl 命令 nandreload 要在 tick 回调里用；实现在 NAND 段（结构体之后） */
+struct AkNandFwd;
+static void ak_nand_reload_fwd(void);
 
 static void ak_tick_cb(void *opaque)
 {
@@ -904,6 +1011,7 @@ static void ak_tick_cb(void *opaque)
        数值门控（节拍周期/相位/断点位）仍在复位时按原逻辑读取，语义不变。 */
     static int env_ready;
     static int e_daifsync, e_trace, e_irqtrace, e_kb, e_shotfast;
+    static int e_shotstat, ak_shot_strict;
     static const char *e_ctl;
     static const char *e_od;
     if (!env_ready) {
@@ -913,9 +1021,12 @@ static void ak_tick_cb(void *opaque)
         e_irqtrace = ak_env("HJX_IRQTRACE") != NULL;
         e_kb       = (ak_env("HJX_KB") && ak_env("HJX_KB")[0] == '1');
         e_shotfast = (ak_env("HJX_SHOT_FAST") && ak_env("HJX_SHOT_FAST")[0] == '1');
+        ak_shot_strict = (ak_env("HJX_SHOT_STRICT") && ak_env("HJX_SHOT_STRICT")[0] == '1');
+        e_shotstat = (ak_env("HJX_SHOTSTAT") && ak_env("HJX_SHOTSTAT")[0] == '1');
         e_ctl      = ak_env("HJX_CTL");
         e_od       = ak_env("HJX_CTLOUT");
     }
+    ak_light_poll();
     /* 续六十八：4.0 的向量表（低地址 0x0）是引导之后才由固件自己装好的，
      * 节拍如果太早开始，IRQ 会 vector 到还没填好的槽里，直接飞进数据区。
      * HJX_TICK_DELAY_MS 让节拍在这么多虚拟毫秒之后才开始真正发 IRQ。 */
@@ -945,7 +1056,11 @@ static void ak_tick_cb(void *opaque)
         }
         if (sd_en) {
             uint32_t pc0 = (uint32_t)ak_cpu_pc();
-            if (pc0 >= 0x3015bb00u && pc0 < 0x3015bb40u) {
+            /* 只认真正的"断电死等"：0x3015bb0c 是一条 `b 0x3015bb0c` 自跳。
+               原来是整段 0x3015bb00..0x3015bb40，把紧随其后的取引脚函数 0x3015bb10
+               也圈进去了 —— 固件正常轮询引脚时 PC 常驻这一段（比如开机等某个引脚），
+               于是被误判成"自动关机"，表现为刚进桌面就自己断电。 */
+            if (pc0 == 0x3015bb0cu) {
                 if (++sd_hits == 200) {
                     fprintf(stderr, "[pwr] 固件进入关机等待（自动关机），通知前端断电\n");
                     if (e_od && *e_od) {
@@ -1029,6 +1144,37 @@ static void ak_tick_cb(void *opaque)
         }
     }
     }
+    /* 引脚 11 的轮询速率 → usbwait.txt：固件停在 U 盘页"等插线"时会紧循环读它，
+     * 前端据此判断"用户已经在设备里点开了 U 盘"，不需要任何前端按钮。 */
+    if ((AKHT % 20) == 0) {
+        static unsigned long long last_ht, last_hits;
+        if (AKHT != last_ht) {
+            unsigned long long d = ak_pin11_hits - last_hits;
+            char pp2[600];
+            FILE *fp2;
+            last_ht = AKHT;
+            last_hits = ak_pin11_hits;
+            snprintf(pp2, sizeof(pp2), "%s/usbwait.txt", e_od ? e_od : "/tmp");
+            fp2 = fopen(pp2, "w");
+            if (fp2) {
+                fprintf(fp2, "%llu %d\n", d, ak_usb_conn);
+                fclose(fp2);
+            }
+        }
+    }
+    /* 重载请求（文件触发）：宿主把卷写回后放一个 nandreload.req，这里看到就重读镜像。
+     * 用文件而不是 ctl 命令，避免与 ctl 分发顺序纠缠，且宿主侧只需 unlink。 */
+    if ((AKHT % 20) == 0) {
+        static int seen;
+        char rq[600];
+        snprintf(rq, sizeof(rq), "%s/nandreload.req", e_od ? e_od : "/tmp");
+        if (access(rq, F_OK) == 0) {
+            unlink(rq);
+            seen++;
+            fprintf(stderr, "[nand] 收到重载请求 #%d，重新从磁盘装载镜像\n", seen);
+            ak_nand_reload_fwd();
+        }
+    }
     /* ---- 实时控制通道：读 HJX_CTL 命令文件，执行 tap / key / shot ---- */
     {
         const char *ctl = e_ctl;
@@ -1056,10 +1202,18 @@ static void ak_tick_cb(void *opaque)
                 if (ctl_sz < ctl_off) ctl_off = 0;   /* 前端重建了文件，从头读 */
                 fseek(cf, ctl_off, SEEK_SET);
                 char line[128];
+                int had_in = 0;   /* 本批 ctl 里是否夹带了输入事件（决定 shot 要不要顺延一拍） */
                 while (fgets(line, sizeof(line), cf)) {
                     if (strchr(line, '\n')) ctl_end = ftell(cf);  /* 只提交完整行 */
+                    /* 板级键盘灯：任何一次按键/触屏输入都让灯重新亮几秒（硬件定时，不是固件引脚） */
+                    if (!strncmp(line, "tap", 3) || !strncmp(line, "pen", 3) ||
+                        !strncmp(line, "drag", 4) || !strncmp(line, "key", 3) ||
+                        !strncmp(line, "mkey", 4) || !strncmp(line, "wkey", 4) ||
+                        !strncmp(line, "pwdown", 6) || !strncmp(line, "pwup", 4))
+                        ak_light_touch();
                     int x, y, hd = 1, x2h = 0, y2h = 0; unsigned pin; char nm[64]; unsigned long rl = 0;
                     if (sscanf(line, "tap %d %d %d", &x, &y, &hd) >= 2) {
+                        had_in = 1;
                         /* 触摸屏镜像修正：校准后固件的系数是 px=239-rawx / py=319-rawy
                          * （因为校准时我们把像素坐标当成 ADC 原始值喂进去了），
                          * 所以这里先把"屏幕像素"翻成 raw 再进控制器，点击才会落在手指位置。*/
@@ -1088,17 +1242,36 @@ static void ak_tick_cb(void *opaque)
                         if (tm <= 0) tm = 10;
                         if (x > 0) ak_ctl_pw_until = ak_ticks_now() + (unsigned)(x / tm + 1);
                         fprintf(stderr, "[ctl] pwkey %d ms (tick=%dms -> %u 拍)\n", x, tm, (unsigned)(x / tm + 1));
+                    } else if (sscanf(line, "mkeydown %d", &x) == 1) {
+                        had_in = 1;
+                        if (x >= 0 && x < 6) { ak_ctl_mkey = x; ak_ctl_mkey_down = 1;
+                                               ak_mkey_consumed = 0; ak_ctl_mkey_t0 = ak_ticks_now(); }
+                        fprintf(stderr, "[ctl] mkeydown %d\n", x);
+                    } else if (!strncmp(line, "mkeyup", 6)) {
+                        had_in = 1;
+                        fprintf(stderr, "[ctl] mkeyup %d consumed=%d\n", ak_ctl_mkey, ak_mkey_consumed);
+                        if (ak_mkey_consumed || ak_ctl_mkey < 0) {
+                            ak_ctl_mkey = -1; ak_ctl_mkey_t0 = 0; ak_ctl_mkey_down = 0; ak_mkey_consumed = 0;
+                        } else {
+                            /* 还没被扫到就松手（快速点按）：退回脉冲模式，按住直到固件读到，避免丢键 */
+                            ak_ctl_mkey_down = 0; ak_mkey_consumed = 0;
+                            ak_ctl_mkey_t0 = ak_ticks_now();
+                        }
                     } else if (sscanf(line, "mkey %d", &x) == 1) {
+                        had_in = 1;
                         if (x >= 0 && x < 6) { ak_ctl_mkey = x; ak_ctl_mkey_t0 = ak_ticks_now(); }
                         fprintf(stderr, "[ctl] mkey %d\n", x);
                     } else if (sscanf(line, "pen down %d %d", &x, &y) == 2) {
+                        had_in = 1;
                         ak_ts_tx = x; ak_ts_ty = y;
                         ak_ctl_pen_hold = 1; ak_ctl_pen_ticks = 0;
                         fprintf(stderr, "[ctl] pen down %d,%d\n", x, y);
                     } else if (sscanf(line, "pen move %d %d", &x, &y) == 2) {
+                        had_in = 1;
                         ak_ts_tx = x; ak_ts_ty = y;
                         fprintf(stderr, "[ctl] pen move %d,%d\n", x, y);
                     } else if (strstr(line, "pen up")) {
+                        had_in = 1;
                         ak_ctl_pen_hold = 0; ak_ctl_pen_ticks = 0;
                         fprintf(stderr, "[ctl] pen up\n");
                     } else if (sscanf(line, "nlog %d", &x) == 1) {
@@ -1161,12 +1334,14 @@ static void ak_tick_cb(void *opaque)
                         cpu_physical_memory_write((hwaddr)x, &dv, 4);
                         fprintf(stderr, "[ctl] poke %08x <- %08x\n", (unsigned)x, (unsigned)dv);
                     } else if (sscanf(line, "keyp %x", &pin) == 1) {
+                        had_in = 1;
                         ak_ctl_keypin = pin; ak_ctl_key_hold = 1; ak_ctl_key_ticks = 0;
                         fprintf(stderr, "[ctl] keyp %02x (按住)\n", pin);
                     } else if (strstr(line, "keyr")) {
                         ak_ctl_key_hold = 0; ak_ctl_key_ticks = 0;
                         fprintf(stderr, "[ctl] keyr (松开)\n");
                     } else if (sscanf(line, "key %x", &pin) == 1) {
+                        had_in = 1;
                         ak_ctl_keypin = pin; ak_ctl_key_hold = 0; ak_ctl_key_ticks = 12;
                         fprintf(stderr, "[ctl] key %02x\n", pin);
                     } else if (sscanf(line, "wkey %x %x", &pin, &x2h) >= 1) {
@@ -1175,6 +1350,7 @@ static void ak_tick_cb(void *opaque)
                         fprintf(stderr, "[ctl] wkey %02x icon=%d win=%08x\n",
                                 pin, ak_wkey_icon, ak_wkey_win);
                     } else if (sscanf(line, "drag %d %d %d %d %d", &x, &y, &hd, &x2h, &y2h) >= 4) {
+                        had_in = 1;
                         ak_ctl_dx1 = x; ak_ctl_dy1 = y;
                         ak_ctl_dx2 = hd; ak_ctl_dy2 = x2h;
                         /* 第 5 个数可指定插值步数（拍），不传就按 8 拍≈80ms，拖动更跟手 */
@@ -1194,10 +1370,19 @@ static void ak_tick_cb(void *opaque)
                             fprintf(stderr, "[stat] virt=%.3fs real=%.3fs speed=%.3fx ticks=%llu\n",
                                     vs, rs, rs > 0 ? vs / rs : 0.0,
                                     (unsigned long long)AKHT);
+                            fprintf(stderr, "[nand] pages=%llu bytes=%llu\n",
+                                    (unsigned long long)ak_nand_pages,
+                                    (unsigned long long)ak_nand_bytes);
                         }
                     } else if (strcmp(line, "pwdown") == 0) {
                         ak_ctl_pw_hold = 1;
                         fprintf(stderr, "[ctl] 电源键按住\n");
+                    } else if (strcmp(line, "nandreload") == 0) {
+                        ak_nand_reload_fwd();
+                    } else if (strncmp(line, "usb", 3) == 0 &&
+                               (line[3] == 0 || line[3] == ' ')) {
+                        ak_usb_conn = atoi(line + 3) ? 1 : 0;
+                        fprintf(stderr, "[ctl] USB %s\n", ak_usb_conn ? "插上（检测脚=高）" : "拔下");
                     } else if (strcmp(line, "pwup") == 0) {
                         ak_ctl_pw_hold = 0;
                         ak_ctl_pw_until = 0;
@@ -1219,7 +1404,9 @@ static void ak_tick_cb(void *opaque)
                         rl = 0;
                         fprintf(stderr, "[ctl] fbraw %08x len=%lu -> %s\n", x, ln, pp);
                     } else if (strstr(line, "shot")) {
-                        ak_shot_pending = 1;   /* 交给下面逐拍比对，画面稳定后再落盘 */
+                        /* 输入 + 取帧同批到达时，本拍先把输入生效、下一拍再拍快照，
+                         * 否则会拍到"点击之前"的那一帧（旧实现靠前端 sleep 120ms 掩盖）。 */
+                        ak_shot_pending = had_in ? 2 : 1;
                     }
                 }
                 fclose(cf);
@@ -1228,19 +1415,35 @@ static void ak_tick_cb(void *opaque)
             if (!e_kb) ak_wkey_inject();
             if (e_kb && AKHT < 40) ak_kb_install_stub();
             if (ak_kb_ticks > 0 && --ak_kb_ticks <= 0) ak_kb_code = 0xff;
-            if (ak_shot_pending && (AKHT % 2) == 1) {
+            /* 取帧触发：默认"收到就拍"，不再等奇偶拍、不再要求连续两拍一致
+             * （旧行为 = HJX_SHOT_STRICT=1，仅用于取证/复现历史现象）。
+             * 两拍一致是调试用的启发式，不是 LCD 硬件语义，放到正常路径上白等 10 ms。 */
+            if (ak_shot_pending == 2) {
+                ak_shot_pending = 1;      /* 让输入先在本拍生效，下一拍再取 */
+            } else if (ak_shot_pending && (ak_shot_strict ? ((AKHT % 2) == 1) : 1)) {
         const char *od = e_od;
         static uint8_t cb_prev[320 * 240 * 3], cb_cur[320 * 240 * 3];
         static int have_prev = 0;
+        int64_t t_snap0 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
         ak_fb_snapshot(cb_cur);
+        if (e_shotstat) ak_shot_t_snap += qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - t_snap0;
         /* HJX_SHOT_FAST=1：不等"两拍一致"，这拍直接落盘。
            时钟页/滚动这类每秒都在变的画面，等稳定会拖到 0.3~1 秒才出一帧，
            前端看起来就是"秒数不是每秒都刷新"。 */
-        if (od && *od && e_shotfast) {
+        if (od && *od && (e_shotfast || !ak_shot_strict)) {
             char p2[600];
+            int64_t tw0 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
             snprintf(p2, sizeof(p2), "%s/now.raw", od);
             FILE *o = fopen(p2, "wb");
             if (o) { fwrite(cb_cur, 1, sizeof(cb_cur), o); fclose(o); }
+            if (e_shotstat) {
+                ak_shot_t_write += qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - tw0;
+                ak_shot_n++;
+                if ((ak_shot_n % 40) == 0)
+                    fprintf(stderr, "[shotstat] n=%d 快照均 %.2f ms 落盘均 %.2f ms\n",
+                            ak_shot_n, ak_shot_t_snap / 1e6 / ak_shot_n,
+                            ak_shot_t_write / 1e6 / ak_shot_n);
+            }
             snprintf(p2, sizeof(p2), "%s/now.ok", od);
             o = fopen(p2, "w");
             if (o) { fputs("ok\n", o); fclose(o); }
@@ -1360,12 +1563,38 @@ static char ak_dspram2_path[256];
 static int ak_dspram2_ms, ak_dspram2_done;
 static int64_t ak_dspram2_t0 = -1;
 
+/* ---- 调试：DSP 内存时间序列（HJX_DSPSEQ=<前缀> + HJX_DSPSEQ_MS=<间隔ms> +
+ * HJX_DSPSEQ_N=<帧数，默认 40>）。与 HJX_DSPRAM2 不同，它不依赖"启动"事件，
+ * 从上电就开始按固定间隔整块转储，用来观察数据区随时间的逐帧变化。 */
+static char ak_dspseq_prefix[256];
+static int ak_dspseq_ms, ak_dspseq_n = 40, ak_dspseq_i;
+static int64_t ak_dspseq_next = -1;
+
 static void ak_harness_cb(void *opaque)
 {
     ak_in_harness = 1;
     ak_hphase++;
     ak_tick_cb(opaque);
     ak_in_harness = 0;
+    if (ak_dspseq_prefix[0] && ak_dspseq_n > 0) {
+        int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+        if (ak_dspseq_next < 0) {
+            ak_dspseq_next = now + ak_dspseq_ms;
+        } else if (now >= ak_dspseq_next && ak_dspseq_i < ak_dspseq_n) {
+            char p[300];
+            FILE *sf;
+            snprintf(p, sizeof(p), "%s-%03d.bin", ak_dspseq_prefix, ak_dspseq_i);
+            sf = fopen(p, "wb");
+            if (sf) {
+                fwrite(ak_dsp_ram, 1, sizeof(ak_dsp_ram), sf);
+                fclose(sf);
+            }
+            fprintf(stderr, "[dspseq] #%d t=%lld ms -> %s (ptr=%04x)\n",
+                    ak_dspseq_i, (long long)now, p, (unsigned)ak_dsp_ptr);
+            ak_dspseq_i++;
+            ak_dspseq_next += ak_dspseq_ms;
+        }
+    }
     if (ak_dspram2_path[0] && !ak_dspram2_done && ak_dspram2_t0 > 0) {
         int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
         if (now - ak_dspram2_t0 >= ak_dspram2_ms) {
@@ -1596,8 +1825,17 @@ static void ak_pio_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         if (address_space_rw(&address_space_memory, r4 + r5,
                              MEMTXATTRS_UNSPECIFIED, pb, sizeof(pb), false) != MEMTX_OK)
             memset(pb, 0xcc, sizeof(pb));
-        fprintf(stderr, "[dspseg] pc=%08x addr=%04x src=%08x len=%u head=",
-                (unsigned)ak_cpu_pc(), (unsigned)val, (unsigned)(r4 + r5), (unsigned)r6);
+        {
+            uint32_t ret = 0, spv = ak_cpu_reg(13);
+            /* 0x301924AC 用 mov lr,#0x20000000 当暂存，LR 已被破坏；
+             * 真正返回地址压在栈上（0x301924A8 起手 str lr,[sp,#-4]!）。 */
+            if (address_space_rw(&address_space_memory, spv,
+                                 MEMTXATTRS_UNSPECIFIED, (uint8_t *)&ret, 4, false) != MEMTX_OK)
+                ret = 0xdeadbeef;
+            fprintf(stderr, "[dspseg] pc=%08x ret=%08x addr=%04x src=%08x len=%u head=",
+                    (unsigned)ak_cpu_pc(), (unsigned)ret, (unsigned)val,
+                    (unsigned)(r4 + r5), (unsigned)r6);
+        }
         for (k = 0; k < (int)sizeof(pb); k++) fprintf(stderr, "%02x", pb[k]);
         fprintf(stderr, "\n");
         /* HJX_DSPDUMP=<文件>：把 0x400E（PCM 段）在下载那一刻的源数据整段落盘，
@@ -1894,6 +2132,36 @@ static void ak_nand_img_open(AkNand *s)
             AK_NAND_PAGE_DATA, AK_NAND_PAGE_OOB, s->wf ? " rw" : " ro");
 }
 
+/* 让模型重新从磁盘镜像装载一遍：模拟器把 C: 卷交给宿主写入后，必须让模型丢掉
+ * 启动时读进内存的旧副本，否则固件看到的还是旧数据（表现为"拔线后要重启才看见新文件"）。
+ * 只在 CPU 已经冻结/停在安全点时才允许调用。 */
+static void ak_nand_reload(AkNand *s)
+{
+    const char *p;
+    FILE *f;
+    size_t rd;
+    if (!s->img) { fprintf(stderr, "[nand] 重载跳过：img 为空\n"); return; }
+    p = ak_env("HJX_NANDIMG");
+    if (!p || !*p) p = "nand/V100_nand.bin";
+    f = fopen(p, "rb");
+    if (!f) {
+        fprintf(stderr, "[nand] 重载失败：打不开 %s\n", p);
+        return;
+    }
+    rd = fread(s->img, 1, (size_t)s->nlen, f);
+    fclose(f);
+    s->pos = 0;
+    fprintf(stderr, "[nand] 已按磁盘重载镜像 %zu 字节\n", rd);
+}
+
+/* 供 ctl 调用：机器实例里的那一个 NAND 设备（单实例，注册时赋值） */
+static AkNand *ak_nand_inst;
+static void ak_nand_reload_fwd(void)
+{
+    fprintf(stderr, "[nand] 收到 nandreload 请求 inst=%p\n", (void *)ak_nand_inst);
+    if (ak_nand_inst) ak_nand_reload(ak_nand_inst);
+}
+
 /* 每片（CE）独立的页空间。4 片并联、每片 0x10000 页（128MiB）；
  * 镜像文件 528MiB = 4 片 × 0x10000 页 × 2112 字节，正好对得上。
  * HJX_DIEPG=<页数> 可改；HJX_NODIE=1 回到旧行为（不区片、4 片全落在片 0，仅作 A/B 对照）。 */
@@ -2066,6 +2334,27 @@ static uint32_t ak_nand_data(AkNand *s, unsigned size)
     if (avail <= 0) return 0;
     n = size;
     if (n > avail) n = (int)avail;
+    if (s->pos == 0) ak_nand_pages++;
+    if (ak_env("HJX_NANDRD") && ((s->pos & 0x3ff) == 0)) {
+        unsigned sp = 0, w[6] = {0,0,0,0,0,0};
+        if (first_cpu) {
+            CPUARMState *e = (CPUARMState *)cpu_env(first_cpu);
+            sp = e->regs[13];
+            cpu_memory_rw_debug(CPU(first_cpu), sp, w, sizeof(w), 0);
+        }
+        if (s->pos >= 0xb921000 && s->pos < 0xb923800) {
+            unsigned d[24];
+            int i;
+            if (sp) cpu_memory_rw_debug(CPU(first_cpu), sp, d, sizeof(d), 0);
+            fprintf(stderr, "[nravi] pc=%08x lr=%08x sp=%08x phys=%08lx\n", ak_cur_pc(), ak_cur_lr(), sp, (long)s->pos);
+            for (i = 0; i < 24; i += 6)
+                fprintf(stderr, "        +%02x: %08x %08x %08x %08x %08x %08x\n", i*4,
+                        d[i], d[i+1], d[i+2], d[i+3], d[i+4], d[i+5]);
+        }
+        fprintf(stderr, "[nr] pc=%08x lr=%08x sp=%08x stk=%08x,%08x,%08x,%08x,%08x,%08x phys=%08lx\n",
+                ak_cur_pc(), ak_cur_lr(), sp, w[0], w[1], w[2], w[3], w[4], w[5], (long)s->pos);
+    }
+    ak_nand_bytes += (uint64_t)n;
     memcpy(&v, s->img + s->pos, n);
     s->pos += n;
     s->burst_pos = s->pos; s->burst_row = (int)s->row; s->burst_col = (int)s->col;
@@ -2459,8 +2748,12 @@ static void ak_audio_cb(void *opaque)
     AkAudio *s = opaque;
     s->r[0x34] |= 0x01;                        /* bit0 = 本次传输完成 */
     if (ak_env("HJX_AUDIO_TRACE")) {
-        fprintf(stderr, "[audio] 传输 #%llu 完成，块内样本数=%u\n",
-                (unsigned long long)s->xfers, (unsigned)*(uint32_t *)(s->r + 0x30));
+        fprintf(stderr, "[audio] 传输 #%llu 完成，块内样本数=%u cfg=%08x ptr=%08x/%08x/%08x\n",
+                (unsigned long long)s->xfers, (unsigned)*(uint32_t *)(s->r + 0x30),
+                (unsigned)*(uint32_t *)(s->r + 4),
+                (unsigned)*(uint32_t *)(s->r + 0x0c),
+                (unsigned)*(uint32_t *)(s->r + 0x14),
+                (unsigned)*(uint32_t *)(s->r + 0x18));
     }
     /* 诊断：把本次传输"应该取走"的数据按源指针抓出来，看里面到底是不是 PCM */
     {
@@ -2494,21 +2787,299 @@ static void ak_audio_cb(void *opaque)
     }
 }
 
+
+/* ---- 0x20040000 块里"第二套寄存器"的现场取样（只读，不改语义）----
+ * 证据：图片浏览驱动 0x301af940 在 fp=0x20040000 上写
+ *   +0x00=2（启动） +0x04=(w|h<<16) +0x08=源 +0x0c=目的，然后死等 +0x10 bit0。
+ * 另 0x301af8cc 往 +0x000 与 +0x400 各写 64 项表（像 IDCT/色彩用表）。
+ * HJX_ENG4DBG=1 时把这三处现场打到 stderr，用来判断这个块到底是什么设备。 */
+static void ak_eng4_dump(AkAudio *s, hwaddr off, uint64_t val)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = ak_env("HJX_ENG4DBG"); on = (e && *e && e[0] != '0'); }
+    if (!on || (off & 0xfff) != 0x00 || (val & 0xffffffffu) != 2) return;
+    uint32_t r[8];
+    for (int i = 0; i < 8; i++) memcpy(&r[i], s->r + i * 4, 4);
+    fprintf(stderr, "[eng4] start: +00=%08x +04=%08x(w=%u h=%u) +08=%08x +0c=%08x +10=%08x\n",
+            r[0], r[1], r[1] & 0xffff, r[1] >> 16, r[2], r[3], r[4]);
+    uint32_t lut[64];
+    for (int i = 0; i < 64; i++) memcpy(&lut[i], s->r + i * 4, 4);
+    fprintf(stderr, "[eng4] tbl@+000:");
+    for (int i = 0; i < 64; i++) fprintf(stderr, " %d", (int)lut[i]);
+    fprintf(stderr, "\n");
+    for (int i = 0; i < 64; i++) memcpy(&lut[i], s->r + 0x400 + i * 4, 4);
+    fprintf(stderr, "[eng4] tbl@+400:");
+    for (int i = 0; i < 64; i++) fprintf(stderr, " %d", (int)lut[i]);
+    fprintf(stderr, "\n");
+    fprintf(stderr, "[eng4] src@%08x:", r[2]);
+    for (int i = 0; i < 32; i++) fprintf(stderr, " %02x", (unsigned)ak_ram8(r[2] + i));
+    fprintf(stderr, "\n[eng4] dst@%08x:", r[3]);
+    for (int i = 0; i < 32; i++) fprintf(stderr, " %02x", (unsigned)ak_ram8(r[3] + i));
+    fprintf(stderr, "\n");
+    {
+        static int dumped;
+        const char *dd = ak_env("HJX_ENG4DUMP");
+        if (dd && *dd && !dumped) {
+            dumped = 1;
+            FILE *f = fopen(dd, "wb");
+            if (f) {
+                fwrite(s->r, 1, sizeof(s->r) < 0x1000 ? sizeof(s->r) : 0x1000, f);
+                uint32_t n = 4 * (r[1] & 0xffff) * (r[1] >> 16);
+                unsigned char *b = g_malloc(n ? n : 1);
+                address_space_read(&address_space_memory, r[2], MEMTXATTRS_UNSPECIFIED, b, n);
+                fwrite(b, 1, n, f);
+                fclose(f);
+                g_free(b);
+                fprintf(stderr, "[eng4] dump %u bytes regs+src -> %s\n", n, dd);
+            }
+        }
+    }
+    /* 表指针：寄存器里凡是落在 RAM 段的值，都把指向的内容打出来 */
+    for (int i = 0; i < 8; i++) {
+        uint32_t pv = r[i];
+        if (pv < 0x30000000u || pv > 0x30900000u) continue;
+        fprintf(stderr, "[eng4] mem@%08x (from reg +%02x):", pv, i * 4);
+        for (int k = 0; k < 128; k++) {
+            if ((k % 32) == 0) fprintf(stderr, "\n   +%03x:", k);
+            fprintf(stderr, " %02x", (unsigned)ak_ram8(pv + k));
+        }
+        fprintf(stderr, "\n");
+    }
+}
+
 static uint64_t ak_audio_read(void *opaque, hwaddr off, unsigned size)
 {
     AkAudio *s = opaque;
     uint64_t v = 0;
     off &= 0xfff;
     if (off + size <= sizeof(s->r)) memcpy(&v, s->r + off, size);
+    /* 诊断开关 HJX_ENG4=1：把 +0x10 的 bit0 当成"完成"位置 1。
+     * 依据：图片浏览驱动 0x301af940 写描述符（+0x00=2、+0x04=w|h<<16、+0x08 源、+0x0c 目的）后
+     * 在 0x301afae0 反复 `ldr r0,[fp,#0x10]; tst r0,#1; beq .`，-d exec 里表现为
+     * 0.12s 内 38,545 次 cpu_io_recompile 回卷到 0x301afabc（占 98% 时间）。
+     * 这个开关只用来做"置位后图片会不会出来"的判别实验，确认前不作为正式语义。 */
+    if (off == 0x10) {
+        const char *e = ak_env("HJX_ENG4");
+        if (e && (e[0] == '1' || !strncmp(e, "done", 4))) v |= 1;
+    }
     return v;
+}
+
+static unsigned ak_ram8(uint32_t a)
+{
+    uint8_t b = 0;
+    address_space_rw(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED, &b, 1, false);
+    return b;
+}
+
+static void ak_eng4_dump(AkAudio *s, hwaddr off, uint64_t val);
+
+
+/* ---- 0x20040000 的 YCbCr→RGB 转换引擎（图片浏览用）----
+ * 固件驱动 0x301af940(buf, dst, w, h) 的完整语义（反汇编 0x301af940-0x301afb00）：
+ *   1) 对 buf 里三段 int16 平面按 8 像素步长做一次"饱和取整"预处理：
+ *      Y:  w*h 个（步长 8x8）
+ *      Cb: (w/2)*h 个，起点 buf + 2*w*h 字节
+ *      Cr: (w/2)*h 个，起点 buf + 2*w*h + w*h 字节   → 4:2:2 水平半采样
+ *   2) 写控制器：+0x04 = w | h<<16，+0x08 = buf，+0x0c = dst，+0x00 = 2（启动）
+ *   3) 轮询 +0x10 bit0 = 1（完成），再调 *(0x301b0050) 回调
+ * 参数实测（打开 80x60 的 b80.jpg）：w=80 h=16 src=0x30840444 dst=0x3083f92c，
+ *   dst 里是 3 字节/像素的 RGB（80*3=240），h=16 是分带处理的高度。
+ * 引擎完成后的数据由驱动交给上层显示，所以这是真硬件动作，模型必须真的搬。
+ */
+static unsigned ak_rd8(uint32_t a)
+{
+    uint8_t b = 0;
+    address_space_rw(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED, &b, 1, false);
+    return b;
+}
+
+static int ak_rd16(uint32_t a)
+{
+    uint16_t v = 0;
+    address_space_rw(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED, (uint8_t *)&v, 2, false);
+    return (int16_t)v;
+}
+
+static void ak_wr16(uint32_t a, uint16_t v)
+{
+    address_space_rw(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED, (uint8_t *)&v, 2, true);
+}
+
+static void ak_wr8(uint32_t a, unsigned v)
+{
+    uint8_t b = (uint8_t)v;
+    address_space_rw(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED, &b, 1, true);
+}
+
+static int ak_clamp8(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
+
+/* 8x8 反余弦变换（浮点直算，够用且不引入未经验证的常数表）。
+ * 输入是固件已经做完反量化、并按 1/8 缩放的 DCT 系数；输出像素 = round(idct) + 128。 */
+static void ak_idct8(const int16_t *co, unsigned char *out, int stride)
+{
+    double tmp[64];
+    int u, v, x, y;
+    static double C[8][8];
+    static int inited;
+    if (!inited) {
+        for (u = 0; u < 8; u++)
+            for (x = 0; x < 8; x++) {
+                double cu = (u == 0) ? 0.35355339059327373 : 0.5;
+                C[u][x] = cu * cos((2 * x + 1) * u * 3.14159265358979323846 / 16.0);
+            }
+        inited = 1;
+    }
+    /* 行方向 */
+    for (v = 0; v < 8; v++)
+        for (x = 0; x < 8; x++) {
+            double sum = 0;
+            for (u = 0; u < 8; u++) sum += C[u][x] * co[v * 8 + u];
+            tmp[v * 8 + x] = sum;
+        }
+    /* 列方向 */
+    for (x = 0; x < 8; x++)
+        for (y = 0; y < 8; y++) {
+            double sum = 0;
+            for (v = 0; v < 8; v++) sum += C[v][y] * tmp[v * 8 + x];
+            int p = (int)floor(sum + 128.0 + 0.5);
+            out[y * stride + x] = (unsigned char)ak_clamp8(p);
+        }
+}
+
+/* 把一个平面（w x h，系数按"图像式"排布：每个 8x8 块落在它对应的像素位置上）解码成像素 */
+static void ak_plane_decode(uint32_t src, int w, int h, unsigned char *out, int stride,
+                            const int16_t *qtab)
+{
+    int bx, by, i, j;
+    int16_t co[64];
+    unsigned char blk[64];
+    /* 允许 w/h 不是 8 的整数倍（最后一条 16 像素带可能只有 12 行、色度只剩 6 行）：
+     * 整块解码后只拷有效行/列。 */
+    for (by = 0; by < h; by += 8)
+        for (bx = 0; bx < w; bx += 8) {
+            for (i = 0; i < 8; i++)
+                for (j = 0; j < 8; j++) {
+                    int rr = by + i, cc = bx + j;
+                    int16_t cv = 0;
+                    if (rr < h && cc < w)
+                        cv = (int16_t)ak_rd16(src + ((uint32_t)rr * w + cc) * 2);
+                    if (qtab) cv = (int16_t)((int)cv * qtab[i * 8 + j] / 2);
+                    co[i * 8 + j] = cv;
+                }
+            ak_idct8(co, blk, 8);
+            for (i = 0; i < 8 && by + i < h; i++)
+                for (j = 0; j < 8 && bx + j < w; j++)
+                    out[(by + i) * stride + bx + j] = blk[i * 8 + j];
+        }
+}
+
+static void ak_eng4_run(AkAudio *s, uint32_t w, uint32_t h, uint32_t src, uint32_t dst)
+{
+    unsigned char *yp, *cbp, *crp;
+    uint32_t cw, ch, wh;
+    int x, y;
+    if (!w || !h || w > 1024 || h > 1024) return;
+    cw = w / 2;
+    ch = h / 2;
+    wh = w * h;
+    if (!cw || !ch) return;
+    yp  = g_malloc((size_t)w * h);
+    cbp = g_malloc((size_t)cw * ch);
+    crp = g_malloc((size_t)cw * ch);
+    {
+        /* 引擎寄存器里带量化表：+0x100 亮度、+0x200 色度，各 64 个 uint32。
+         * 实测（与 JPEG DQT 逐项比对）内容是 2×Q，按"自然序"排列，反量化时除 2。 */
+        int16_t qy[64], qc[64];
+        int k;
+        for (k = 0; k < 64; k++) {
+            uint32_t vy = 0, vc = 0;
+            memcpy(&vy, s->r + 0x100 + k * 4, 4);
+            memcpy(&vc, s->r + 0x200 + k * 4, 4);
+            if (vy > 1023) vy = 1023;
+            if (vc > 1023) vc = 1023;
+            qy[k] = (int16_t)vy;
+            qc[k] = (int16_t)vc;
+        }
+        /* 系数缓冲实测布局（与驱动 0x301af940 / 软件路径 0x301c5630 一致）：
+         *   Y:  src + 0        ，w×h   个 int16，行宽 w
+         *   Cb: src + 2*w*h   字节，行宽 w/2，实际只有 h/2 行（4:2:0；后半是 4:2:2 的预留区）
+         *   Cr: src + 3*w*h   字节，同上
+         */
+        ak_plane_decode(src,             (int)w,  (int)h, yp,  (int)w,  qy);
+        ak_plane_decode(src + wh * 2,    (int)cw, (int)ch, cbp, (int)cw, qc);
+        ak_plane_decode(src + wh * 3,    (int)cw, (int)ch, crp, (int)cw, qc);
+    }
+    /* 输出：YUV 4:2:2 三平面字节（驱动 0x301c5630 的软件路径就是这么写的）：
+     *   Y @ dst、Cb @ dst + w*h、Cr @ dst + w*h*1.5；色度按行复制成 h 行。 */
+    for (y = 0; y < (int)h; y++)
+        for (x = 0; x < (int)w; x++)
+            ak_wr8(dst + (uint32_t)y * w + x, yp[y * w + x]);
+    for (y = 0; y < (int)h; y++)
+        for (x = 0; x < (int)cw; x++) {
+            ak_wr8(dst + wh + (uint32_t)y * cw + x, cbp[(y / 2) * cw + x]);
+            ak_wr8(dst + wh + wh / 2 + (uint32_t)y * cw + x, crp[(y / 2) * cw + x]);
+        }
+    {
+        static int done;
+        const char *pl = ak_env("HJX_ENG4PL");
+        if (pl && *pl && !done) {
+            char fn[512];
+            done = 1;
+            snprintf(fn, sizeof(fn), "%s-Y.raw", pl); FILE *f = fopen(fn, "wb");
+            if (f) { fwrite(yp, 1, (size_t)w * h, f); fclose(f); }
+            snprintf(fn, sizeof(fn), "%s-U.raw", pl); f = fopen(fn, "wb");
+            if (f) { fwrite(cbp, 1, (size_t)cw * ch, f); fclose(f); }
+            snprintf(fn, sizeof(fn), "%s-V.raw", pl); f = fopen(fn, "wb");
+            if (f) { fwrite(crp, 1, (size_t)cw * ch, f); fclose(f); }
+            snprintf(fn, sizeof(fn), "%s.txt", pl); f = fopen(fn, "w");
+            if (f) { fprintf(f, "w=%u h=%u cw=%u ch=%u\n", w, h, cw, ch); fclose(f); }
+        }
+    }
+    g_free(yp); g_free(cbp); g_free(crp);
 }
 
 static void ak_audio_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
+    ak_eng4_dump(opaque, off, val);
+    {
+        static int on = -1, n;
+        if (on < 0) { const char *e = ak_env("HJX_ENGW"); on = (e && *e && e[0] != '0'); }
+        if (on && (off & 0xfff) >= 0x14 && n < 4000)
+            fprintf(stderr, "[engw] +%03x <- %08x (sz%u)\n", (unsigned)(off & 0xfff), (unsigned)val, size), n++;
+    }
     AkAudio *s = opaque;
     off &= 0xfff;
     if (off + size > sizeof(s->r)) return;
     memcpy(s->r + off, &val, size);
+    if (off == 0x00) {
+        uint32_t wh = *(uint32_t *)(s->r + 4);
+        uint32_t src = *(uint32_t *)(s->r + 0x08);
+        uint32_t dst = *(uint32_t *)(s->r + 0x0c);
+        if ((val & 0x100) == 0) s->r[0x10] &= ~0x01u;      /* 新命令：清完成位 */
+        if ((val & 0xff) == 2) {                            /* 2 = 启动 YCbCr→RGB */
+            {   /* 诊断：第 N 次转换后打开 exec 轨迹，看解码完到绘制之间到底走了哪些代码 */
+                static int runcnt, logat = -1;
+                const char *le = ak_env("HJX_ENG4LOG");
+                if (logat < 0) logat = (le && *le) ? atoi(le) : 0;
+                if (logat > 0 && ++runcnt >= logat) {
+                    extern unsigned qemu_loglevel;
+                    extern bool qemu_set_log(int, Error **);
+                    Error *err = NULL;
+                    if (!(qemu_loglevel & CPU_LOG_EXEC)) {
+                        qemu_set_log((int)(qemu_loglevel | CPU_LOG_EXEC), &err);
+                        fprintf(stderr, "[eng4] LOGON after %d runs\n", runcnt);
+                    }
+                    logat = 0;
+                }
+            }
+            if (ak_env("HJX_ENG4TRACE"))
+                fprintf(stderr, "[eng4] run w=%u h=%u src=%08x dst=%08x\n",
+                        wh & 0xffff, (wh >> 16) & 0xffff, src, dst);
+            ak_eng4_run(s, wh & 0xffff, (wh >> 16) & 0xffff, src, dst);
+            s->r[0x10] |= 0x01;                             /* 完成位（同步搬完即置位） */
+        }
+    }
     if (off == 0x00 && (val & 0x10)) {
         uint32_t n = *(uint32_t *)(s->r + 0x30);
         const char *hs = ak_env("HJX_AUDIO_HZ");
@@ -2539,14 +3110,35 @@ static const MemoryRegionOps ak_audio_ops = {
 typedef struct AkLcd {
     AkRegFile reg;
     MemoryRegion iomem;
+    QEMUTimer *done;
+    int busy;
 } AkLcd;
+
+/* LCD/2D 引擎的"做完"标志。固件 2D 贴图例程（0x30159CA4）的流程是：
+ * 写源/目的矩形、写 +0x04 的 bit0 启动位，然后轮询 +0x68 的 bit1 直到置位。
+ * 我们原来把 +0x68 恒定返回 4（bit2），于是这个轮询永远不退出 —— 色拉英语一进
+ * 启动画面就卡死在 0x30159DCC。这里按器件语义建模：写启动位后 busy，
+ * HJX_LCDDONE_MS（默认 2ms）后置 done，+0x68 读回 4|2。 */
+static void ak_lcd_done_cb(void *opaque)
+{
+    AkLcd *s = opaque;
+    s->busy = 0;
+}
 
 static uint64_t ak_lcd_read(void *opaque, hwaddr off, unsigned size)
 {
     AkLcd *s = opaque;
 
     if (off == 0x68) {
-        return 4;                     /* 固件在等这个值 */
+        /* bit2 恒置（历史值，开机/桌面路径依赖它）；bit1 = 引擎空闲/完成。
+         * HJX_LCD68=<值> 可整体覆盖，供 A/B 对照。 */
+        static int32_t v68 = -1;
+        if (v68 < 0) {
+            const char *e = ak_env("HJX_LCD68");
+            v68 = e && *e ? (int32_t)strtoul(e, NULL, 0) : -1;
+        }
+        if (v68 >= 0) return (uint32_t)v68;
+        return 4u | (s->busy ? 0u : 2u);
     }
     return ak_reg_read(&s->reg, off, size);
 }
@@ -2559,11 +3151,46 @@ static void ak_lcd_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         fprintf(stderr, "[lcd] W %03x v=%08x n=%d\n", (unsigned)(off & 0xfff), (uint32_t)val, ++cnt);
     if ((off & 0xfff) == 0x18)
         ak_fb_track_page(val);
+    /* 屏方向：+0x10 是两个 16 位字段（0x0140_00f0 = 竖屏 240x320；0x00f0_0140 = 横屏 320x240）。
+     * 只是把这件硬件事实告诉前端（写 orient.txt），不改任何硬件语义。 */
+    if ((off & 0xfff) == 0x10) {
+        unsigned lo = (unsigned)(val & 0xffff), hi = (unsigned)(val >> 16);
+        unsigned w = 0, h = 0;
+        static unsigned ow, oh;
+        /* 只认这两个整屏尺寸取值，其它 +0x10 写入是局部/中间值，忽略：
+         *   0x0140_00f0 = 竖屏 240x320；0x00f0_0140 = 横屏 320x240 */
+        if (hi == 0x0140u && lo == 0x00f0u) { w = 240; h = 320; }
+        else if (hi == 0x00f0u && lo == 0x0140u) { w = 320; h = 240; }
+        if (w && (w != ow || h != oh)) {
+            const char *dir = ak_env("HJX_CTLOUT");
+            ow = w; oh = h;
+            if (dir && *dir) {
+                char pp[512];
+                FILE *fp;
+                snprintf(pp, sizeof(pp), "%s/orient.txt", dir);
+                fp = fopen(pp, "w");
+                if (fp) { fprintf(fp, "%ux%u\n", w, h); fclose(fp); }
+            }
+        }
+    }
     /* 续八十九：+0x04 bit0=1 是"提交这一帧"。此刻 +0x18 指向的页就是面板真正显示的那页；
      * 固件提交后会立刻把 +0x18 预置成另一页继续画，所以直接读 +0x18 拿到的是"还没画的页"，
      * 表现就是画面在桌面页和残影页（校准页/上一屏）之间来回跳。这里按固件真实提交语义记下来。 */
     if ((off & 0xfff) == 0x04 && (val & 1)) {
         uint32_t cur = (uint32_t)ak_reg_read(&s->reg, 0x18, 4);
+        /* 启动 2D 引擎：先 busy，过 ms 再置 done（供 +0x68 轮询） */
+        if (s->done) {
+            static int32_t dms = -1;
+            if (dms < 0) {
+                const char *e = ak_env("HJX_LCDDONE_MS");
+                dms = e && *e ? atoi(e) : 2;
+                if (dms < 0) dms = 0;
+            }
+            s->busy = 1;
+            timer_mod(s->done,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      (int64_t)dms * SCALE_MS);
+        }
         if (ak_fb_is_ram(cur)) {
             if (ak_env("HJX_FBTRACE"))
                 fprintf(stderr, "[lcd] COMMIT base=%08x\n", cur);
@@ -3213,11 +3840,14 @@ static void ak3223_v100_init(MachineState *machine)
     memory_region_init_io(&s->lcd.iomem, NULL, &ak_lcd_ops, &s->lcd,
                           "ak3223.lcd", 0x1000);
     memory_region_add_subregion(sysmem, AK_LCD_BASE, &s->lcd.iomem);
+    s->lcd.busy = 0;
+    s->lcd.done = timer_new_ns(QEMU_CLOCK_VIRTUAL, ak_lcd_done_cb, &s->lcd);
     ak_lcd_reg_p = &s->lcd.reg;      /* 供截图/FBDUMP 按 LCD+0x18 定位帧缓冲 */
 
     /* ---- NAND ---- */
     memory_region_init_io(&s->kb, NULL, &ak_kb_ops, s, "ak3223.kb", 0x1000);
     memory_region_add_subregion(sysmem, AK_KB_BASE, &s->kb);
+    ak_nand_inst = &s->nand;
     memory_region_init_io(&s->nand.iomem, NULL, &ak_nand_ops, &s->nand,
                           "ak3223.nand", 0x1000);
     memory_region_add_subregion(sysmem, AK_NAND_BASE, &s->nand.iomem);
@@ -3241,6 +3871,24 @@ static void ak3223_v100_init(MachineState *machine)
             memory_region_init_io(&ak_sd.iomem, NULL, &ak_sd_ops, &ak_sd,
                                   "ak3223.sd", 0x1000);
             memory_region_add_subregion_overlap(sysmem, AK_SD_BASE, &ak_sd.iomem, 1);
+        }
+    }
+
+    /* ---- 调试：DSP 内存时间序列（HJX_DSPSEQ / HJX_DSPSEQ_MS / HJX_DSPSEQ_N） ---- */
+    {
+        const char *sq = ak_env("HJX_DSPSEQ");
+        const char *sm = ak_env("HJX_DSPSEQ_MS");
+        const char *sn = ak_env("HJX_DSPSEQ_N");
+        if (sq && *sq) {
+            pstrcpy(ak_dspseq_prefix, sizeof(ak_dspseq_prefix), sq);
+            ak_dspseq_ms = sm && *sm ? atoi(sm) : 500;
+            if (ak_dspseq_ms < 20) ak_dspseq_ms = 20;
+            ak_dspseq_n = sn && *sn ? atoi(sn) : 40;
+            if (ak_dspseq_n < 0) ak_dspseq_n = 0;
+            ak_dspseq_next = -1;
+            ak_dspseq_i = 0;
+            fprintf(stderr, "[dspseq] 每 %d ms 转储一次，共 %d 帧 → %s-NNN.bin\n",
+                    ak_dspseq_ms, ak_dspseq_n, ak_dspseq_prefix);
         }
     }
 
