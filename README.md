@@ -30,7 +30,7 @@ model/ak3223_v100.c     机器模型（放进 qemu/hw/arm/ 编译）
 frontend/run.py         浏览器前端：抓帧、收触摸/按键、控制 QEMU
 frontend/build_nand.py  从固件重建可开机 NAND 镜像
 frontend/*.patch        两处页级补丁
-docs/排障记录.md         完整排障过程（141 节，含全部取证数据）
+docs/排障记录.md         完整排障过程（142 节，含全部取证数据）
 ```
 
 固件、NAND 镜像、编译好的二进制**不入库**，见 [Releases](../../releases)。

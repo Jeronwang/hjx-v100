@@ -240,6 +240,21 @@ static unsigned ak_ctl_keypin = 0xffffffffu;
 static int ak_ctl_key_ticks = 0;
 /* 按住不放语义：keyp 拉低引脚直到 keyr，对应真机方向键"按住连按" */
 static int ak_ctl_key_hold = 0;
+/* 按键最短按住时间（真机手指按下就是几十毫秒，固件按真实时间去抖）。
+ * 前端一次"点击"可能把 keyp/keyr 发得相隔不到 1ms，固件一次都没采样到，表现就是
+ * "点了没反应"。这里按住时长用虚拟时钟兜底：keyr 只登记"想松手"，引脚到点才真抬起。 */
+static int64_t ak_key_press_ns = 0;     /* 本次按下的时刻 */
+static int64_t ak_key_low_until_ns = 0; /* 引脚至少保持到这一刻 */
+static int ak_key_min_ms(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = g_getenv("HJX_KEYMIN_MS");
+        v = (e && *e) ? atoi(e) : 120;
+        if (v < 0) v = 0;
+    }
+    return v;
+}
 /* 运行时"长按电源键"：ctl 命令 pwkey <ms> 让 bank0 +0x00C bit11 在这段时间内读高（按下）。
  * 真机上长按电源键会走正常关机流程（固件自行 save configure），用于验证"校准是否在关机时落盘"。 */
 static unsigned ak_ctl_pw_until = 0;
@@ -625,7 +640,9 @@ mkey_done: ;
                             ak_ctl_pen_elapsed, ak_ctl_pen_samples);
             }
         }
-        if (ak_ctl_key_ticks > 0 || ak_ctl_key_hold) {
+        if (ak_ctl_key_ticks > 0 || ak_ctl_key_hold ||
+            (ak_key_low_until_ns &&
+             qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < ak_key_low_until_ns)) {
             v &= ~(1ull << (ak_ctl_keypin & 0x1f));
             if (ak_ctl_key_ticks > 0) ak_ctl_key_ticks--;
         }
@@ -1336,13 +1353,22 @@ static void ak_tick_cb(void *opaque)
                     } else if (sscanf(line, "keyp %x", &pin) == 1) {
                         had_in = 1;
                         ak_ctl_keypin = pin; ak_ctl_key_hold = 1; ak_ctl_key_ticks = 0;
+                        ak_key_press_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+                        ak_key_low_until_ns = 0;
                         fprintf(stderr, "[ctl] keyp %02x (按住)\n", pin);
                     } else if (strstr(line, "keyr")) {
+                        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+                        int64_t need = ak_key_press_ns + (int64_t)ak_key_min_ms() * 1000000LL;
                         ak_ctl_key_hold = 0; ak_ctl_key_ticks = 0;
-                        fprintf(stderr, "[ctl] keyr (松开)\n");
+                        /* 按得太短：先把引脚继续拉低到最短按住时间，避免固件一次都没采样到 */
+                        ak_key_low_until_ns = (now < need) ? need : 0;
+                        fprintf(stderr, "[ctl] keyr (松开, 补 %" PRId64 "ms)\n",
+                                ak_key_low_until_ns ? (ak_key_low_until_ns - now) / 1000000 : 0);
                     } else if (sscanf(line, "key %x", &pin) == 1) {
                         had_in = 1;
-                        ak_ctl_keypin = pin; ak_ctl_key_hold = 0; ak_ctl_key_ticks = 12;
+                        ak_ctl_keypin = pin; ak_ctl_key_hold = 0; ak_ctl_key_ticks = 0;
+                        ak_key_low_until_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                              (int64_t)ak_key_min_ms() * 1000000LL;
                         fprintf(stderr, "[ctl] key %02x\n", pin);
                     } else if (sscanf(line, "wkey %x %x", &pin, &x2h) >= 1) {
                         ak_wkey_code = (int)pin;

@@ -1471,15 +1471,30 @@ window.addEventListener('blur',release);
 /* 实体键 = 真按住：pointerdown 拉低引脚并一直保持，pointerup 才松开。
    真机方向键按住会连按，这个语义必须由"引脚保持低电平"实现，
    不能用一次性的 key 脉冲（以前按住只会选中按钮文字）。 */
-function keyHold(p){post('/key?pin='+p+'&act=down');}
-function keyRelease(p){post('/key?pin='+p+'&act=up').then(function(b){if(b)setImg(b);});}
+/* 按键请求串行化：down 与 up 各是一次 HTTP 请求，每次都要等一帧渲染才返回。
+   并发发出时两条请求可能乱序，出现"按下被后到的松开顶掉"→ 表现为点了没反应、
+   或者键一直卡住。这里用一条队列保证 down 一定先于 up 落地。 */
+var keyQ=Promise.resolve();
+function keySend(pin,act){
+  keyQ=keyQ.then(function(){
+    return post('/key?pin='+pin+'&act='+act).then(function(b){if(b&&act==='up')setImg(b);});
+  });
+  return keyQ;
+}
+function keyHold(p){keySend(p,'down');}
+function keyRelease(p){keySend(p,'up');}
+/* 最短按住 120ms：真机手指按下就是这个量级，点得太快固件采样不到。
+   模型侧也有同样的兜底（HJX_KEYMIN_MS），两边都做是为了按住时长看起来更接近真机。 */
+var KEY_MIN_MS=120;
 function bindKey(id,pin){
   var b=document.getElementById(id);
-  var held=false;
-  function down(e){if(e)e.preventDefault();if(held)return;held=true;
+  var held=false, t0=0;
+  function down(e){if(e)e.preventDefault();if(held)return;held=true;t0=Date.now();
     try{b.setPointerCapture(e&&e.pointerId);}catch(err){}
     keyHold(pin);}
-  function up(e){if(e)e.preventDefault();if(!held)return;held=false;keyRelease(pin);}
+  function up(e){if(e)e.preventDefault();if(!held)return;held=false;
+    var w=KEY_MIN_MS-(Date.now()-t0); if(w<0)w=0;
+    setTimeout(function(){keyRelease(pin);}, w);}
   b.addEventListener('pointerdown',down);
   b.addEventListener('pointerup',up);
   b.addEventListener('pointercancel',up);
