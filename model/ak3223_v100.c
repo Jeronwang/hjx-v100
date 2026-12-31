@@ -6325,17 +6325,22 @@ static void hlv_composite(uint8_t *dst) {
     if (!hlv.on) { logged_x0 = -1; return; }
     if (g_vrect_w <= 0 || g_vrect_h <= 0) return;
     int x0 = g_vrect_x0, y0 = g_vrect_y0, ww = g_vrect_w, wh = g_vrect_h;
-    /* 产品信息页内嵌视频：固件播放器写 LCD 视频窗口 cport 0x50..0x53 为
-     * (11,80)-(228,233)，而该产品信息界面图片控件的内容区是 (11,86)-(228,239)
-     * （同尺寸 218x154，静态底图 3px 边框内侧）。按固件送显矩形精确识别此页面，
-     * 仅对这一矩形下移 6px 对齐控件内容区；MP4 播放器窗口 (13,87)-(225,246)
-     * 等其他视频窗口必须保持原坐标，不能一刀切按素材名偏移。 */
+    /* 按固件 cport 0x50..0x53 送显矩形区分两套播放器窗口（同一 AVI 素材会被两者共用，
+     * 不能按素材名一刀切偏移）：
+     *  - 产品信息页内嵌视频：cport (11,80)-(228,233) 218x154，界面图片控件内容区为
+     *    (11,86)-(228,239)（静态底图 3px 边框内侧），下移 6px 对齐控件内容区；
+     *  - MP4 播放器窗口：cport (13,87)-(225,246) 213x160 比固件原生黑框
+     *    (14,74)-(225,231) 212x158 明显偏下；真实码流路径 mvr 的居中框为
+     *    (16,75,208x156)，这里把 hlv 帧桥统一到同一框，mvr 未就绪时也不会错位闪跳。
+     *    其他窗口保持原坐标。 */
     int pic_ctrl = (x0 == 11 && y0 == 80 && ww == 218 && wh == 154);
+    int mp4_win  = (x0 == 13 && y0 == 87 && ww == 213 && wh == 160);
     if (pic_ctrl) y0 += 6;
+    else if (mp4_win) { x0 = 16; y0 = 75; ww = 208; wh = 156; }
     if (x0 != logged_x0 || y0 != logged_y0 || ww != logged_ww || wh != logged_wh) {
         logged_x0 = x0; logged_y0 = y0; logged_ww = ww; logged_wh = wh;
         fprintf(stderr, "[hlv] 叠加窗口矩形 x0=%d y0=%d w=%d h=%d%s\n", x0, y0, ww, wh,
-                pic_ctrl ? " (对齐图片控件内容区)" : "");
+                pic_ctrl ? " (对齐图片控件内容区)" : (mp4_win ? " (对齐 MP4 原生黑框)" : ""));
     }
     int fw = hlv.fw > 0 ? hlv.fw : HLV_W, fh = hlv.fh > 0 ? hlv.fh : HLV_VH;
     if (x0 < 0 || y0 < 0 || x0 + ww > HLV_W || y0 + wh > 320) return;
