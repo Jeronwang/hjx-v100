@@ -6304,7 +6304,6 @@ static struct {
     int on, fps, nframes, last_idx;
     int fw, fh;            /* 预解码帧实际宽高（不超过 240x192，与源视频等比） */
     int yuv_bytes;
-    int win_control;       /* 窗口内嵌 AVI（win_* 素材）：叠加须对齐固件图片控件内容区 */
     long t0_ms, pause_acc_ms, last_tick_ms;
     FILE *fp;
     uint8_t yuv[HLV_YUV_MAX];
@@ -6322,25 +6321,21 @@ static long hlv_req_t0_ms = 0, hlv_req_retry_ms = 0;
 static int hlv_is_on(void) { return hlv.on || mvr_is_on(); }
 static void hlv_composite(uint8_t *dst) {
     if (mvr_is_on() || mvr_fs_land) { mvr_composite(dst); return; }
-    static int logged_on = 0;
-    if (!hlv.on) { logged_on = 0; return; }
-    if (g_vrect_w <= 0 || g_vrect_h <= 0) {
-        if (g_vrect_w > 0 && !logged_on) {
-            logged_on = 1;
-            fprintf(stderr, "[hlv] 叠加窗口矩形 x0=%d y0=%d w=%d h=%d\n", g_vrect_x0, g_vrect_y0, g_vrect_w, g_vrect_h);
-        }
-        return;
-    }
+    static int logged_x0 = -1, logged_y0 = -1, logged_ww = -1, logged_wh = -1;
+    if (!hlv.on) { logged_x0 = -1; return; }
+    if (g_vrect_w <= 0 || g_vrect_h <= 0) return;
     int x0 = g_vrect_x0, y0 = g_vrect_y0, ww = g_vrect_w, wh = g_vrect_h;
-    /* 窗口内嵌 AVI（产品信息页）：固件播放器写 LCD 视频窗口 cport 0x50..0x53 为
-     * (11,80)-(228,233)，而固件界面图片控件的内容区是 (11,86)-(228,239)（同尺寸
-     * 218x154，静态底图 3px 边框内侧；控件见静态底图实测像素 y=86..239）。播放器
-     * 送显矩形比图片控件高 6px，按控件内容区对齐后视频正好落在图片框内。 */
-    if (hlv.win_control) y0 += 6;
-    if (!logged_on) {
-        logged_on = 1;
+    /* 产品信息页内嵌视频：固件播放器写 LCD 视频窗口 cport 0x50..0x53 为
+     * (11,80)-(228,233)，而该产品信息界面图片控件的内容区是 (11,86)-(228,239)
+     * （同尺寸 218x154，静态底图 3px 边框内侧）。按固件送显矩形精确识别此页面，
+     * 仅对这一矩形下移 6px 对齐控件内容区；MP4 播放器窗口 (13,87)-(225,246)
+     * 等其他视频窗口必须保持原坐标，不能一刀切按素材名偏移。 */
+    int pic_ctrl = (x0 == 11 && y0 == 80 && ww == 218 && wh == 154);
+    if (pic_ctrl) y0 += 6;
+    if (x0 != logged_x0 || y0 != logged_y0 || ww != logged_ww || wh != logged_wh) {
+        logged_x0 = x0; logged_y0 = y0; logged_ww = ww; logged_wh = wh;
         fprintf(stderr, "[hlv] 叠加窗口矩形 x0=%d y0=%d w=%d h=%d%s\n", x0, y0, ww, wh,
-                hlv.win_control ? " (对齐图片控件内容区)" : "");
+                pic_ctrl ? " (对齐图片控件内容区)" : "");
     }
     int fw = hlv.fw > 0 ? hlv.fw : HLV_W, fh = hlv.fh > 0 ? hlv.fh : HLV_VH;
     if (x0 < 0 || y0 < 0 || x0 + ww > HLV_W || y0 + wh > 320) return;
@@ -7247,7 +7242,6 @@ static int hlv_open_asset(const char *dir, const HlvAsset *a, unsigned vw, unsig
     if (nf <= 0) { fclose(f); return 0; }
     hlv.fp = f; hlv.nframes = nf; hlv.fps = fps;
     hlv.fw = fw; hlv.fh = fh; hlv.yuv_bytes = ysz;
-    hlv.win_control = (strncmp(a->name, "win_", 4) == 0);
     hlv.last_idx = 0; hlv.pause_acc_ms = 0; hlv.last_tick_ms = 0;
     hlv.t0_ms = t0_ms;
     if (fread(hlv.yuv, 1, ysz, f) != (size_t)ysz) { fclose(f); hlv.fp = NULL; return 0; }
