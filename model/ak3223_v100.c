@@ -6299,13 +6299,22 @@ static void hle_dispatch(CPUARMState *e) {
 #define HLV_VH 192
 #define HLV_Y0 64
 #define HLV_YPLAN (HLV_W * HLV_VH)
+#define HLV_YUV_MAX (HLV_YPLAN * 3 / 2)
 static struct {
     int on, fps, nframes, last_idx;
+    int fw, fh;            /* 预解码帧实际宽高（不超过 240x192，与源视频等比） */
+    int yuv_bytes;
     long t0_ms, pause_acc_ms, last_tick_ms;
     FILE *fp;
-    uint8_t yuv[HLV_YPLAN * 3 / 2];
+    uint8_t yuv[HLV_YUV_MAX];
     uint8_t rgb[HLV_W * HLV_VH * 3];
 } hlv;
+/* 窗口内播 AVI（如“产品信息”页内嵌的 C:\_预置资料\[预置]心有大未来.avi）：
+ * run.py 按固件给出的指纹（w h fps nf 音频字节 采样率）用 ffmpeg 预解码到 vframes/win_*.yuv420。
+ * 第一次打开时素材还没生成，先写 avi_win.req 再由 tick 定时重扫，不阻塞模型断点。 */
+static int hlv_waiting = 0;
+static unsigned hlv_req_vw, hlv_req_vh, hlv_req_vfps, hlv_req_vnf, hlv_req_vab, hlv_req_vsr;
+static long hlv_req_t0_ms = 0, hlv_req_retry_ms = 0;
 
 /* 不写客户机物理内存（避免覆盖与帧缓冲重叠的媒体状态块），只在模型快照输出端把视频
  * 缩放到固件本次送显指定的 LCD 窗口矩形 (0x50..0x53)，矩形外保持原窗口内容不动。 */
@@ -6320,13 +6329,14 @@ static void hlv_composite(uint8_t *dst) {
     }
     if (g_vrect_w <= 0 || g_vrect_h <= 0) return;
     int x0 = g_vrect_x0, y0 = g_vrect_y0, ww = g_vrect_w, wh = g_vrect_h;
+    int fw = hlv.fw > 0 ? hlv.fw : HLV_W, fh = hlv.fh > 0 ? hlv.fh : HLV_VH;
     if (x0 < 0 || y0 < 0 || x0 + ww > HLV_W || y0 + wh > 320) return;
     for (int yy = 0; yy < wh; yy++) {
-        int sy = (yy * HLV_VH) / wh;
+        int sy = (yy * fh) / wh;
         uint8_t *drow = dst + ((y0 + yy) * HLV_W + x0) * 3;
-        const uint8_t *srow = hlv.rgb + (sy * HLV_W) * 3;
+        const uint8_t *srow = hlv.rgb + (sy * fw) * 3;
         for (int xx = 0; xx < ww; xx++) {
-            int sx = (xx * HLV_W) / ww;
+            int sx = (xx * fw) / ww;
             drow[xx * 3]     = srow[sx * 3];
             drow[xx * 3 + 1] = srow[sx * 3 + 1];
             drow[xx * 3 + 2] = srow[sx * 3 + 2];
@@ -6334,13 +6344,15 @@ static void hlv_composite(uint8_t *dst) {
     }
 }
 static void hlv_yuv_to_rgb(const uint8_t *yuv) {
-    const uint8_t *Y = yuv, *U = yuv + HLV_YPLAN, *V = U + HLV_YPLAN / 4;
-    for (int y = 0; y < HLV_VH; y++) {
-        uint8_t *row = hlv.rgb + (y * HLV_W) * 3;
-        const uint8_t *yr = Y + y * HLV_W;
-        const uint8_t *ur = U + (y >> 1) * (HLV_W / 2);
-        const uint8_t *vr = V + (y >> 1) * (HLV_W / 2);
-        for (int x = 0; x < HLV_W; x++) {
+    int fw = hlv.fw > 0 ? hlv.fw : HLV_W, fh = hlv.fh > 0 ? hlv.fh : HLV_VH;
+    int ysz = fw * fh;
+    const uint8_t *Y = yuv, *U = yuv + ysz, *V = U + ysz / 4;
+    for (int y = 0; y < fh; y++) {
+        uint8_t *row = hlv.rgb + (y * fw) * 3;
+        const uint8_t *yr = Y + y * fw;
+        const uint8_t *ur = U + (y >> 1) * (fw / 2);
+        const uint8_t *vr = V + (y >> 1) * (fw / 2);
+        for (int x = 0; x < fw; x++) {
             int c = (int)yr[x] - 16; if (c < 0) c = 0;
             int d = (int)ur[x >> 1] - 128, e = (int)vr[x >> 1] - 128;
             int r = (298 * c + 409 * e + 128) >> 8;
@@ -6367,7 +6379,9 @@ static void hlv_state_write(int on) {
 }
 static void hlv_close(void) {
     if (hlv.on) fprintf(stderr, "[hlv] 视频播放结束/停止 idx=%d，叠加关闭\n", hlv.last_idx);
+    if (hlv_waiting) fprintf(stderr, "[hlv] 等待预解码期间停止，取消请求\n");
     hlv.on = 0;
+    hlv_waiting = 0;
     hlv_state_write(0);
     g_vrect_w = 0; g_vrect_h = 0;
     if (hlv.fp) { fclose(hlv.fp); hlv.fp = NULL; }
@@ -7143,6 +7157,110 @@ static int mvr_tick(void) { return 0; }
 static void ak_orient_sync(void) { }
 #endif
 
+typedef struct {
+    char name[128];
+    int fps, nf, fw, fh;
+} HlvAsset;
+
+static int hlv_scan_asset(const char *dir, unsigned vw, unsigned vh, unsigned vfps,
+                          unsigned vnf, unsigned vab, unsigned vsr, HlvAsset *out)
+{
+    char vdir[512];
+    snprintf(vdir, sizeof(vdir), "%s/vframes", dir);
+    DIR *dp = opendir(vdir);
+    if (!dp) { fprintf(stderr, "[hlv] 打不开目录 %s\n", vdir); return 0; }
+    int best_score = -1;
+    HlvAsset best; memset(&best, 0, sizeof(best));
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        const char *nm = de->d_name;
+        size_t nl = strlen(nm);
+        if (nl < 6 || strcmp(nm + nl - 5, ".info") != 0) continue;
+        char ip[600];
+        snprintf(ip, sizeof(ip), "%s/%s", vdir, nm);
+        FILE *fi = fopen(ip, "r");
+        if (!fi) continue;
+        unsigned ifps = 0, inf = 0, iw = 0, ih = 0, iab = 0, isr = 0;
+        unsigned ifw = HLV_W, ifh = HLV_VH;
+        int got = fscanf(fi, "%u %u %u %u %u %u %u %u",
+                         &ifps, &inf, &iw, &ih, &iab, &isr, &ifw, &ifh);
+        fclose(fi);
+        if (got < 2 || inf != vnf) continue;
+        if (got < 7) { ifw = HLV_W; ifh = HLV_VH; }
+        if (got == 7) ifh = HLV_VH;
+        if (ifw < 16 || ifh < 16 || ifw > HLV_W || ifh > HLV_VH || (ifw & 1) || (ifh & 1)) {
+            ifw = HLV_W; ifh = HLV_VH;
+        }
+        int score = -1;
+        if (got >= 4 && iw == vw && ih == vh) {
+            if (ifps != vfps) continue;
+            score = 10;
+            if (got >= 5 && iab == vab) score += 4;
+            if (got >= 6 && isr == vsr) score += 2;
+        } else if (got == 2 && strcmp(nm, "avi1.info") == 0 && vw == 320) {
+            score = 5; /* 兼容旧两字段 avi1.info */
+        }
+        if (score > best_score) {
+            best_score = score;
+            memset(&best, 0, sizeof(best));
+            size_t cl = (nl - 5 < sizeof(best.name) - 1) ? nl - 5 : sizeof(best.name) - 1;
+            memcpy(best.name, nm, cl); best.name[cl] = 0;
+            best.fps = (int)ifps; best.nf = (int)inf;
+            best.fw = (int)ifw; best.fh = (int)ifh;
+        }
+    }
+    closedir(dp);
+    if (best_score < 0) return 0;
+    *out = best;
+    return 1;
+}
+
+static int hlv_open_asset(const char *dir, const HlvAsset *a, unsigned vw, unsigned vh,
+                          unsigned vfps, unsigned vnf, unsigned vab, unsigned vsr,
+                          long t0_ms, int waited)
+{
+    char path[600];
+    snprintf(path, sizeof(path), "%s/vframes/%s.yuv420", dir, a->name);
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "[hlv] 找不到 %s\n", path); return 0; }
+    int fw = a->fw, fh = a->fh;
+    int ysz = fw * fh * 3 / 2;
+    if (fw < 16 || fh < 16 || fw > HLV_W || fh > HLV_VH || ysz > (int)sizeof(hlv.yuv)) {
+        fclose(f); return 0;
+    }
+    int fps = a->fps > 0 ? a->fps : 25;
+    int nf = a->nf;
+    if (nf <= 0) { fseek(f, 0, SEEK_END); nf = (int)(ftell(f) / ysz); rewind(f); }
+    if (nf <= 0) { fclose(f); return 0; }
+    hlv.fp = f; hlv.nframes = nf; hlv.fps = fps;
+    hlv.fw = fw; hlv.fh = fh; hlv.yuv_bytes = ysz;
+    hlv.last_idx = 0; hlv.pause_acc_ms = 0; hlv.last_tick_ms = 0;
+    hlv.t0_ms = t0_ms;
+    if (fread(hlv.yuv, 1, ysz, f) != (size_t)ysz) { fclose(f); hlv.fp = NULL; return 0; }
+    hlv_yuv_to_rgb(hlv.yuv);
+    hlv.on = 1;
+    hlv_waiting = 0;
+    hlv_state_write(1);
+    fprintf(stderr, "[hlv] 视频桥开启 %s frames=%d fps=%d 帧%dx%d (指纹 %ux%u nf=%u ab=%u sr=%u)%s\n",
+        a->name, nf, fps, fw, fh, vw, vh, vnf, vab, vsr, waited ? " [预解码完成后接入]" : "");
+    return 1;
+}
+
+static void hlv_write_req(unsigned vw, unsigned vh, unsigned vfps, unsigned vnf,
+                          unsigned vab, unsigned vsr)
+{
+    const char *od = ak_env("HJX_CTLOUT");
+    if (!od || !*od) return;
+    char p[600], tp[620];
+    snprintf(p, sizeof(p), "%s/avi_win.req", od);
+    snprintf(tp, sizeof(tp), "%s/avi_win.req.tmp.%d", od, (int)getpid());
+    FILE *f = fopen(tp, "w");
+    if (!f) return;
+    fprintf(f, "%u %u %u %u %u %u\n", vw, vh, vfps, vnf, vab, vsr);
+    fclose(f);
+    rename(tp, p);
+}
+
 static void hlv_open_now(void) {
     if (ak_env("HJX_NO_HLV")) return;
     {
@@ -7161,6 +7279,7 @@ static void hlv_open_now(void) {
     cpu_memory_rw_debug(qemu_get_cpu(0), 0x306e5c34u, (uint8_t*)&ctx, 4, false);
     if (ctx) cpu_memory_rw_debug(qemu_get_cpu(0), ctx, (uint8_t*)cw, sizeof(cw), false);
     unsigned vw = cw[1], vh = cw[2], vsr = cw[11], vfps = cw[21], vnf = cw[29], vab = cw[32];
+    long now_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
 
     /* 新 avi_play 到来时先关旧视频，避免上一片未停直接挡住新片选择 */
     hlv_close();
@@ -7169,70 +7288,21 @@ static void hlv_open_now(void) {
         return;
     }
 
-    char vdir[512];
-    snprintf(vdir, sizeof(vdir), "%s/vframes", dir);
-    DIR *dp = opendir(vdir);
-    if (!dp) { fprintf(stderr, "[hlv] 打不开目录 %s\n", vdir); return; }
-
-    char best[128] = {0};
-    int best_score = -1;
-    struct dirent *de;
-    while ((de = readdir(dp)) != NULL) {
-        const char *nm = de->d_name;
-        size_t nl = strlen(nm);
-        if (nl < 6 || strcmp(nm + nl - 5, ".info") != 0) continue;
-        char ip[600];
-        snprintf(ip, sizeof(ip), "%s/%s", vdir, nm);
-        FILE *fi = fopen(ip, "r");
-        if (!fi) continue;
-        unsigned ifps = 0, inf = 0, iw = 0, ih = 0, iab = 0, isr = 0;
-        int got = fscanf(fi, "%u %u %u %u %u %u", &ifps, &inf, &iw, &ih, &iab, &isr);
-        fclose(fi);
-        if (got < 2 || inf != vnf) continue;
-        int score = -1;
-        if (got >= 4 && iw == vw && ih == vh) {
-            if (ifps != vfps) continue;
-            score = 10;
-            if (got >= 5 && iab == vab) score += 4;
-            if (got >= 6 && isr == vsr) score += 2;
-        } else if (got == 2 && strcmp(nm, "avi1.info") == 0 && vw == 320) {
-            score = 5; /* 兼容旧两字段 avi1.info */
-        }
-        if (score > best_score) {
-            best_score = score;
-            size_t cl = (nl - 5 < sizeof(best) - 1) ? nl - 5 : sizeof(best) - 1;
-            memcpy(best, nm, cl); best[cl] = 0;
-        }
-    }
-    closedir(dp);
-
-    if (!best[0]) {
-        fprintf(stderr, "[hlv] 未匹配视频指纹 w=%u h=%u fps=%u nf=%u ab=%u sr=%u：不贴假片头\n",
-            vw, vh, vfps, vnf, vab, vsr);
+    HlvAsset a;
+    if (hlv_scan_asset(dir, vw, vh, vfps, vnf, vab, vsr, &a)) {
+        hlv_open_asset(dir, &a, vw, vh, vfps, vnf, vab, vsr, now_ms, 0);
         return;
     }
 
-    char path[600], ipath[600];
-    snprintf(path, sizeof(path), "%s/vframes/%s.yuv420", dir, best);
-    snprintf(ipath, sizeof(ipath), "%s/vframes/%s.info", dir, best);
-    FILE *fi = fopen(ipath, "r");
-    int fps = 25, nf = 0;
-    if (fi) { if (fscanf(fi, "%d %d", &fps, &nf) != 2) nf = 0; fclose(fi); }
-    FILE *f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "[hlv] 找不到 %s\n", path); return; }
-    if (nf <= 0) { fseek(f, 0, SEEK_END); nf = (int)(ftell(f) / (HLV_YPLAN * 3 / 2)); rewind(f); }
-    if (nf <= 0) { fclose(f); return; }
-    hlv.fp = f; hlv.nframes = nf; hlv.fps = (fps > 0) ? fps : 25; hlv.last_idx = 0;
-    hlv.pause_acc_ms = 0; hlv.last_tick_ms = 0;
-    hlv.t0_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
-    if (fread(hlv.yuv, 1, sizeof(hlv.yuv), f) == sizeof(hlv.yuv)) {
-        hlv_yuv_to_rgb(hlv.yuv);
-        hlv.on = 1;
-        hlv_state_write(1);
-    }
-    if (!hlv.on) { fclose(f); hlv.fp = NULL; return; }
-    fprintf(stderr, "[hlv] 视频桥开启 %s frames=%d fps=%d (指纹 %ux%u nf=%u ab=%u sr=%u)\n",
-        best, nf, hlv.fps, vw, vh, vnf, vab, vsr);
+    /* 用户视频（如“产品信息”页内嵌 AVI）尚无预解码帧：请前端按指纹用 ffmpeg 生成，
+     * 模型随后在 tick 里定时重扫素材目录，生成后从原始起播时刻接着播（与伴音同步）。 */
+    hlv_waiting = 1;
+    hlv_req_vw = vw; hlv_req_vh = vh; hlv_req_vfps = vfps;
+    hlv_req_vnf = vnf; hlv_req_vab = vab; hlv_req_vsr = vsr;
+    hlv_req_t0_ms = now_ms; hlv_req_retry_ms = now_ms;
+    hlv_write_req(vw, vh, vfps, vnf, vab, vsr);
+    fprintf(stderr, "[hlv] 未匹配视频指纹 w=%u h=%u fps=%u nf=%u ab=%u sr=%u：已请求前端预解码（avi_win.req），等待接入\n",
+        vw, vh, vfps, vnf, vab, vsr);
 }
 
 /* 调试探针：仅 HJX_PROBE=1 时启用，用模型 MMU 视角读 VA 写固定文件供外部观测 */
@@ -7309,6 +7379,19 @@ static void ak_probe_tick(void)
 static void hlv_tick(void) {
     ak_orient_sync();
     if (hlv_pending_open) { hlv_pending_open = 0; hlv_open_now(); }
+    if (!hlv.on && hlv_waiting) {
+        long now_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+        if (now_ms - hlv_req_retry_ms >= 400) {
+            hlv_req_retry_ms = now_ms;
+            const char *dir = hle_assets();
+            HlvAsset a;
+            if (dir && *dir && hlv_scan_asset(dir, hlv_req_vw, hlv_req_vh, hlv_req_vfps,
+                                              hlv_req_vnf, hlv_req_vab, hlv_req_vsr, &a)) {
+                hlv_open_asset(dir, &a, hlv_req_vw, hlv_req_vh, hlv_req_vfps, hlv_req_vnf,
+                               hlv_req_vab, hlv_req_vsr, hlv_req_t0_ms, 1);
+            }
+        }
+    }
     if (hlv.on) {
         mvr_release_on_hlv();   /* 片头素材接管时清 mvr 残留；固件不触发新的 avi_play 前不改走 mvr */
     } else if (mvr_tick()) {
@@ -7324,8 +7407,9 @@ static void hlv_tick(void) {
     if (idx < 0) idx = 0;
     if (idx >= hlv.nframes) { hlv_close(); return; }
     if (idx == hlv.last_idx) return;
-    if (fseek(hlv.fp, (long)idx * sizeof(hlv.yuv), SEEK_SET) == 0 &&
-        fread(hlv.yuv, 1, sizeof(hlv.yuv), hlv.fp) == sizeof(hlv.yuv)) {
+    int ysz = hlv.yuv_bytes > 0 ? hlv.yuv_bytes : (int)sizeof(hlv.yuv);
+    if (fseek(hlv.fp, (long)idx * ysz, SEEK_SET) == 0 &&
+        fread(hlv.yuv, 1, ysz, hlv.fp) == (size_t)ysz) {
         hlv.last_idx = idx;
         hlv_yuv_to_rgb(hlv.yuv);
     }

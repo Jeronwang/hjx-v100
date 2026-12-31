@@ -3166,6 +3166,164 @@ def fs_vid_export_loop():
             time.sleep(0.5)
 
 
+def _win_find_preset_avi(v):
+    """找“产品信息”页内嵌的预置视频：固件路径是 C:\\_预置资料\\[预置]心有大未来.avi；
+    若 NAND 里的文件是历史上传的无前缀名，也按同目录同名回退。"""
+    for gp in (r'C:\_预置资料\[预置]心有大未来.avi',
+               r'C:\_预置资料\心有大未来.avi',
+               r'C:\心有大未来.avi'):
+        try:
+            e = _vid_find_in_vol(v, gp, 0)
+        except Exception:
+            e = None
+        if e:
+            return gp, e
+
+    def _scan_dir(cl, prefix):
+        try:
+            ents = v.read_dir(cl)
+        except Exception:
+            return None
+        for e in ents:
+            if e['name'] in ('.', '..') or (e['attr'] & 0x10):
+                continue
+            if e['name'].lower().endswith('.avi') and '心有大未来' in e['name']:
+                return prefix + '\\' + e['name'], e
+        return None
+
+    try:
+        root = v.read_dir(v.root_cluster)
+    except Exception:
+        root = []
+    for e in root:
+        if (e['attr'] & 0x10) and e['name'] == '_预置资料':
+            hit = _scan_dir(e['cluster'], 'C:\\_预置资料')
+            if hit:
+                return hit
+    hit = _scan_dir(v.root_cluster, 'C:')
+    return hit if hit else (None, None)
+
+
+def win_vid_export_loop():
+    """按模型 avi_win.req（w h fps nf ab sr）把“产品信息”页内嵌 AVI 预解码成
+    hle-assets/vframes/win_*.yuv420（≤240x192、逐行 yuv420p），供模型窗口内叠加。
+    产物写入 hle-assets，跨重启复用；首次打开时 ffmpeg 解码约 1~2 秒。"""
+    req_p = os.path.join(FAST, 'avi_win.req')
+    vdir = os.path.join(HERE, 'hle-assets', 'vframes')
+    done_key = None
+    fail_until = 0.0
+    while True:
+        try:
+            if not os.path.exists(req_p):
+                time.sleep(0.3); continue
+            try:
+                txt = open(req_p, 'r').read().split()
+            except OSError:
+                time.sleep(0.3); continue
+            if len(txt) < 6:
+                time.sleep(0.3); continue
+            try:
+                vw, vh, vfps, vnf, vab, vsr = [int(x) for x in txt[:6]]
+            except ValueError:
+                time.sleep(0.3); continue
+            if min(vw, vh, vfps, vnf) <= 0:
+                time.sleep(0.3); continue
+            key = (vw, vh, vfps, vnf, vab, vsr)
+            stem = 'win_%dx%d_%dfps_%dfr' % (vw, vh, vfps, vnf)
+            ipath = os.path.join(vdir, stem + '.info')
+            ypath = os.path.join(vdir, stem + '.yuv420')
+            if os.path.isfile(ipath) and os.path.isfile(ypath):
+                if key != done_key:
+                    try:
+                        vals = [int(x) for x in open(ipath).read().split()]
+                        if len(vals) >= 6 and tuple(vals[:6]) == key:
+                            done_key = key
+                    except Exception:
+                        pass
+                time.sleep(0.3); continue
+            if key == done_key or time.time() < fail_until:
+                time.sleep(0.3); continue
+
+            v = None
+            try:
+                v = Vol(NAND, writable=False)
+                gp, e = _win_find_preset_avi(v)
+                if not e:
+                    print('[winvid] 找不到预置视频（C:\\_预置资料\\[预置]心有大未来.avi），等待文件出现', flush=True)
+                    fail_until = time.time() + 2.0
+                    time.sleep(0.3); continue
+                data = b''.join(v.cread(c) for c in v.chain(e['cluster']))[:e['size']]
+                if len(data) < 1024 or len(data) != int(e['size']):
+                    print('[winvid] 读取预置视频失败/长度不符 size=%d got=%d' % (int(e['size']), len(data)), flush=True)
+                    fail_until = time.time() + 1.0
+                    time.sleep(0.3); continue
+            finally:
+                if v is not None:
+                    try: v.f.close()
+                    except Exception: pass
+
+            cdir = os.path.join(HERE, 'work', 'vidcache')
+            os.makedirs(cdir, exist_ok=True)
+            src_p = os.path.join(cdir, stem + '.src.avi')
+            src_tmp = src_p + '.tmp.%d' % os.getpid()
+            with open(src_tmp, 'wb') as of:
+                of.write(data)
+            os.replace(src_tmp, src_p)
+
+            # 等比缩进 240x192 内且宽高保持偶数（320x240 -> 240x180），叠加时按源比例铺到固件视频窗口
+            maxw, maxh = 240, 192
+            if vw * maxh >= vh * maxw:
+                dw = maxw; dh = int(round(maxw * vh / float(vw)))
+            else:
+                dh = maxh; dw = int(round(maxh * vw / float(vh)))
+            if dw > maxw: dw = maxw
+            if dh > maxh: dh = maxh
+            dw &= ~1; dh &= ~1
+            if dw < 16 or dh < 16:
+                fail_until = time.time() + 1.0; time.sleep(0.3); continue
+
+            ff = os.path.join(HERE, 'bin', 'ffmpeg-static')
+            if not os.path.isfile(ff) or not os.access(ff, os.X_OK):
+                ff = 'ffmpeg' if subprocess.call(['which', 'ffmpeg'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0 else None
+            if not ff:
+                print('[winvid] 没有 ffmpeg，无法预解码产品信息视频', flush=True)
+                fail_until = time.time() + 3.0; time.sleep(0.3); continue
+
+            os.makedirs(vdir, exist_ok=True)
+            tmp_y = ypath + '.tmp.%d' % os.getpid()
+            t0 = time.time()
+            r = subprocess.run([ff, '-v', 'error', '-y', '-i', src_p,
+                                '-vf', 'scale=%d:%d:flags=fast_bilinear' % (dw, dh),
+                                '-f', 'rawvideo', '-pix_fmt', 'yuv420p', tmp_y],
+                               capture_output=True, timeout=300)
+            fb = dw * dh * 3 // 2
+            nf_actual = 0
+            if r.returncode == 0 and os.path.isfile(tmp_y):
+                nb = os.path.getsize(tmp_y)
+                nf_actual = nb // fb
+                if nf_actual <= 0 or nb != nf_actual * fb:
+                    nf_actual = 0
+            if nf_actual <= 0:
+                try: os.unlink(tmp_y)
+                except OSError: pass
+                print('[winvid] ffmpeg 预解码失败 rc=%s %s' % (r.returncode, (r.stderr or b'')[:200],), flush=True)
+                fail_until = time.time() + 2.0; time.sleep(0.3); continue
+            if nf_actual != vnf:
+                print('[winvid] 提示：实测帧数 %d 与固件指纹 %d 不同，按固件指纹登记' % (nf_actual, vnf), flush=True)
+            os.replace(tmp_y, ypath)
+            info_tmp = ipath + '.tmp.%d' % os.getpid()
+            with open(info_tmp, 'w') as f:
+                f.write('%d %d %d %d %d %d %d %d\n' % (vfps, vnf, vw, vh, vab, vsr, dw, dh))
+            os.replace(info_tmp, ipath)
+            done_key = key
+            print('[winvid] 窗口视频预解码完成 %s: %d 帧 %dx%d (%.2fs, 源 %dx%d@%dfps) -> %s'
+                  % (gp, nf_actual, dw, dh, time.time() - t0, vw, vh, vfps, stem), flush=True)
+        except Exception as ex:
+            print('[winvid] 预解码异常: %r' % (ex,), flush=True)
+            fail_until = time.time() + 1.0
+            time.sleep(0.5)
+
+
 def vid_export_loop():
     """按模型 vid.req 把 C: 卷真实视频一次性导出到本地文件，供模型 libviddec 解真实码流。
     轮换 4 个槽位文件名，保证新文件路径字符串不同、触发解码器重新 open；固定小状态文件不超界。"""
@@ -3293,6 +3451,7 @@ def main():
     threading.Thread(target=usb_idle_watch, daemon=True).start()
     threading.Thread(target=vid_export_loop, daemon=True).start()
     threading.Thread(target=fs_vid_export_loop, daemon=True).start()
+    threading.Thread(target=win_vid_export_loop, daemon=True).start()
     time.sleep(1.0)
     port = a.port or free_port()
     srv = ThreadingHTTPServer(("0.0.0.0", port), H)
