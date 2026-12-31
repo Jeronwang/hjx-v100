@@ -3129,7 +3129,7 @@ def _rgb_cache_find(prefix, src_prefix, sz, dw, dh):
 
 
 def fs_vid_export_loop():
-    """全屏横屏专用高清预解码（独立槽位与缓存，不干扰非全屏 201x156 帧桥）。
+    """全屏横屏专用高清预解码（独立槽位与缓存，不干扰非全屏 211x158 帧桥）。
     监听 FAST/fs_vid.req (gp\tsz\tdw\tdh)，写 FAST/fs_vid.ok。"""
     req_p = os.path.join(FAST, 'fs_vid.req')
     ok_p = os.path.join(FAST, 'fs_vid.ok')
@@ -3436,9 +3436,9 @@ def vid_export_loop():
                         ff = 'ffmpeg' if subprocess.call(['which', 'ffmpeg'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0 else None
                     dw, dh = req_dw, req_dh
                     if dw < 16 or dh < 16:
-                        dw, dh = 201, 156
-                    if dw > 210: dw = 210
-                    if dh > 156: dh = 156
+                        dw, dh = 211, 158
+                    if dw > 211: dw = 211
+                    if dh > 158: dh = 158
                     rgb_p, rgb_nf = _rgb_cache_find('vid', 'vid_src', sz, dw, dh)
                     if rgb_p:
                         print('[mvr] 复用窗口码流帧缓存 %s: %d 帧 (%dx%d)' % (gp, rgb_nf, dw, dh), flush=True)

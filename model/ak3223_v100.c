@@ -6343,14 +6343,15 @@ static void hlv_composite(uint8_t *dst) {
      * 不能按素材名一刀切偏移）：
      *  - 产品信息页内嵌视频：cport (11,80)-(228,233) 218x154，界面图片控件内容区为
      *    (11,86)-(228,239)（静态底图 3px 边框内侧），下移 6px 对齐控件内容区；
-     *  - MP4 播放器窗口：cport (13,87)-(225,246) 213x160 比固件原生黑框
-     *    (14,74)-(225,231) 212x158 明显偏下；真实码流路径 mvr 的居中框为
-     *    (16,75,208x156)，这里把 hlv 帧桥统一到同一框，mvr 未就绪时也不会错位闪跳。
+     *  - MP4 播放器窗口：cport (13,87)-(225,246) 213x160 比固件原生黑框明显偏下；
+     *    实测固件黑底内区为 (15,74)-(225,231) 211x158（外沿 x=14/226、y=73/232 是
+     *    窗口自身 1px 深灰描边）。视频必须铺满整个黑底内区，否则四周留下细黑边。
+     *    hlv 与 mvr 两条帧桥统一到该框，mvr 未就绪时也不会错位闪跳。
      *    其他窗口保持原坐标。 */
     int pic_ctrl = (x0 == 11 && y0 == 80 && ww == 218 && wh == 154);
     int mp4_win  = (x0 == 13 && y0 == 87 && ww == 213 && wh == 160);
     if (pic_ctrl) y0 += 6;
-    else if (mp4_win) { x0 = 16; y0 = 75; ww = 208; wh = 156; }
+    else if (mp4_win) { x0 = 15; y0 = 74; ww = 211; wh = 158; }
     if (x0 != logged_x0 || y0 != logged_y0 || ww != logged_ww || wh != logged_wh) {
         logged_x0 = x0; logged_y0 = y0; logged_ww = ww; logged_wh = wh;
         fprintf(stderr, "[hlv] 叠加窗口矩形 x0=%d y0=%d w=%d h=%d%s\n", x0, y0, ww, wh,
@@ -6426,7 +6427,7 @@ static void hlv_close(void) {
  * 仅当固件窗口标题含 " - MP4" 且 libviddec.so 可用时接管 MP4 播放器：
  * - 当前文件来自 0x30801b3c 路径串 + ctx+0x298 文件大小，由 run.py 从 FAT 一次性导出为本地 avi；
  * - 当前帧号直接读 ctx+0x78（随固件播放/暂停/快进/快退/重播真实变化）；
- * - 画面等比缩放到原生黑框 (14,74,212,158) 内，不遮时间码/绿进度条/虚拟键；
+ * - 画面铺满原生黑底内区 (15,74,211,158)，不遮时间码/绿进度条/虚拟键；
  * - 不写客户机物理内存，只在抓屏输出端合成；暂停复用缓存帧零解码，停止露出原生 CD 皮肤。 */
 #ifndef _WIN32
 typedef int (*mvr_get_fn)(const char *, int, int, int, int, void *);
@@ -6461,7 +6462,7 @@ static char mvr_req_rgb[512] = {0};
 static int mvr_req_rgb_frames = 0;
 static int mvr_last_got = -1;
 static uint8_t mvr_bg_rgb[212 * 158 * 3];
-/* 全屏横屏独立高清帧槽：尺寸可达 320x240，与非全屏 201x156 mvr.rgb 完全隔离 */
+/* 全屏横屏独立高清帧槽：尺寸可达 320x240，与非全屏 211x158 mvr.rgb 完全隔离 */
 static uint8_t fs_hd_out[320 * 240 * 3];
 static uint8_t fs_hd_tmp[320 * 240 * 3];   /* worker 私有暂存：pread 完成后持锁整帧拷入 fs_hd_out */
 static int fs_hd_ready = 0, fs_hd_dw = 320, fs_hd_dh = 240, fs_hd_frames = 0;
@@ -6786,11 +6787,12 @@ static int mvr_title_is_mp4(void) {
     cpu_memory_rw_debug(qemu_get_cpu(0), 0x30801728u, (uint8_t*)t, 80, false);
     return strstr(t, " - MP4") != NULL;
 }
-/* 固件 MP4 播放器视频窗口固定为 4:3 原生黑框内区 (16,75,208x156)（黑框 14,74..225,231）。
- * 片源统一缩放到该窗口铺满，避免 352x272 等略窄片源按源比例缩进后左右各多留约 5px 黑边。 */
+/* 固件 MP4 播放器黑底内区实测为 (15,74)-(225,231) 211x158（外沿 x=14/226、y=73/232
+ * 是窗口 1px 深灰描边）。片源统一缩放铺满整个黑底内区，既不留模拟器黑边，
+ * 也不把 352x272 等略窄片源按源比例缩进后左右各多留约 5px 黑边。 */
 static void mvr_set_window_rect(void) {
-    mvr.dw = 208; mvr.dh = 156;
-    mvr.ox = 16;  mvr.oy = 75;
+    mvr.dw = 211; mvr.dh = 158;
+    mvr.ox = 15;  mvr.oy = 74;
 }
 static void mvr_calc_rect(uint32_t ctx) {
     if (mvr.dw > 0 && mvr.dh > 0) return;
@@ -6837,7 +6839,7 @@ static int mvr_try_read_ok(const char *od) {
             if (access(t3 + 1, R_OK) == 0) {
                 snprintf(mvr.rgb_path, sizeof(mvr.rgb_path), "%s", t3 + 1);
                 mvr.rgb_frames = r_nf;
-                /* 窗口尺寸恒为固件原生 208x156；仅登记帧数与路径，不按旧缓存尺寸改写框 */
+                /* 窗口尺寸恒为固件原生 211x158；仅登记帧数与路径，不按旧缓存尺寸改写框 */
                 (void)r_dw; (void)r_dh;
             }
         }
@@ -7014,7 +7016,7 @@ static int mvr_tick(void) {
                 }
             }
             /* 后台请求 320x240 全屏高清预解码（与源 AVI 及横屏玻璃 1:1，左右不留黑边），
-             * 未完成前先用现有 208x156 帧等比放大 */
+             * 未完成前先用现有 211x158 帧等比放大 */
             if (!fs_hd_ready) {
                 const char *od = hle_outdir();
                 if (od && *od && (!fs_hd_last_req_ms || fs_now_ms - fs_hd_last_req_ms >= 2000)) {
