@@ -221,6 +221,8 @@ static void ak_fb_track_page(uint64_t v)
 /* 性能测量：HJX_SHOTSTAT=1 时累计"快照/落盘"耗时，进程退出打印 */
 static int64_t ak_shot_t_snap, ak_shot_t_write;
 static int ak_shot_n;
+/* 视频帧号推进后置 1：模型在节拍里主动发布一帧到共享内存，前端取帧免发 shot 排队。 */
+static int ak_auto_shot_dirty = 0;
 
 /* 背光档位（自检背光测试与系统背光设置实证）：
  * 固件 0x3015a430 → GPIO_set_output(0x12)/GPIO_set_output(0x13) 写 bank0 输出锁存 +0x10
@@ -2102,20 +2104,24 @@ static void ak_tick_cb(void *opaque)
              * 两拍一致是调试用的启发式，不是 LCD 硬件语义，放到正常路径上白等 10 ms。 */
             if (ak_shot_pending == 2) {
                 ak_shot_pending = 1;      /* 让输入先在本拍生效，下一拍再取 */
-            } else if (ak_shot_pending && (ak_shot_strict ? ((AKHT % 2) == 1) : 1)) {
+            } else if ((ak_shot_pending && (ak_shot_strict ? ((AKHT % 2) == 1) : 1)) ||
+                       (!ak_shot_pending && ak_auto_shot_dirty)) {
         const char *od = e_od;
         static uint8_t cb_prev[320 * 240 * 3], cb_cur[320 * 240 * 3];
         static int have_prev = 0;
+        int auto_shot = !ak_shot_pending;
+        ak_auto_shot_dirty = 0;
         int64_t t_snap0 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
         ak_fb_snapshot(cb_cur);
         if (e_shotstat) ak_shot_t_snap += qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - t_snap0;
         /* HJX_SHOT_FAST=1：不等"两拍一致"，这拍直接落盘。
            时钟页/滚动这类每秒都在变的画面，等稳定会拖到 0.3~1 秒才出一帧，
-           前端看起来就是"秒数不是每秒都刷新"。 */
-        if (od && *od && (e_shotfast || !ak_shot_strict)) {
+           前端看起来就是"秒数不是每秒都刷新"。
+           视频帧号推进（ak_auto_shot_dirty）时同拍直发，前端取帧免发 shot 排队等一拍。 */
+        if (od && *od && (auto_shot || e_shotfast || !ak_shot_strict)) {
             int64_t tw0 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
             ak_shot_publish(od, cb_cur);
-            if (e_shotstat) {
+            if (e_shotstat && !auto_shot) {
                 ak_shot_t_write += qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - tw0;
                 ak_shot_n++;
                 if ((ak_shot_n % 40) == 0)
@@ -2124,7 +2130,7 @@ static void ak_tick_cb(void *opaque)
                             ak_shot_t_write / 1e6 / ak_shot_n);
             }
             ak_shot_pending = 0; have_prev = 0;
-        } else if (have_prev && memcmp(cb_prev, cb_cur, sizeof(cb_cur)) == 0 && od && *od) {
+        } else if (!auto_shot && have_prev && memcmp(cb_prev, cb_cur, sizeof(cb_cur)) == 0 && od && *od) {
             ak_shot_publish(od, cb_cur);
             fprintf(stderr, "[ctl] shot\n");
             ak_shot_pending = 0; have_prev = 0;
@@ -4470,6 +4476,9 @@ static uint32_t g_lcd_cport_idx = 0, g_lcd_cport_val[128];
  * 之前模型只把它存进 g_lcd_cport_val[] 不解释，导致全屏点击后固件已切横屏全屏布局，
  * 模型仍按竖屏窗口显示（画面停在旧窗口 UI、视频不铺满）。 */
 static uint32_t g_lcd_dir_cfg = 0xd000u;
+/* 经 ak_orient_sync() 连续 4 拍稳定后的真实屏方向（0=竖屏 240x320，1=横屏 320x240）。
+ * orient.txt、mvr 全屏态与视频叠加护栏共用这一个信号，避免"方向已切、叠加未切"的错位花屏。 */
+static int ak_orient_land = 0;
 static int g_vrect_x0 = 0, g_vrect_y0 = 0, g_vrect_w = 0, g_vrect_h = 0;
 /* 2D 重绘信号（窗口模式下区分“播放器界面在屏上”与“被文件选择窗口等新界面盖掉”）：
  *   - 播放器每帧写 mode=0 视频框 blit (13,87)-(225,246) → g_vid_blit_ms 刷新；
@@ -6318,11 +6327,16 @@ static long hlv_req_t0_ms = 0, hlv_req_retry_ms = 0;
 
 /* 不写客户机物理内存（避免覆盖与帧缓冲重叠的媒体状态块），只在模型快照输出端把视频
  * 缩放到固件本次送显指定的 LCD 窗口矩形 (0x50..0x53)，矩形外保持原窗口内容不动。 */
-static int hlv_is_on(void) { return hlv.on || mvr_is_on(); }
+/* 全屏态也要纳入叠加开关：高清帧桥尚未就绪时由 mvr_composite 全屏清黑过渡，
+ * 绝不能把竖屏行宽的固件缓冲直接交前端按 320x240 解读成错位花屏。 */
+static int hlv_is_on(void) { return hlv.on || mvr_is_on() || mvr_fs_land; }
 static void hlv_composite(uint8_t *dst) {
     if (mvr_is_on() || mvr_fs_land) { mvr_composite(dst); return; }
     static int logged_x0 = -1, logged_y0 = -1, logged_ww = -1, logged_wh = -1;
     if (!hlv.on) { logged_x0 = -1; return; }
+    /* 固件 LCD 已切横屏时竖屏坐标叠加会按 320 行宽解读成整屏错位条纹，
+     * 这里一律让位给 mvr 全屏帧桥 / 固件原生横屏画面。 */
+    if (ak_orient_land) return;
     if (g_vrect_w <= 0 || g_vrect_h <= 0) return;
     int x0 = g_vrect_x0, y0 = g_vrect_y0, ww = g_vrect_w, wh = g_vrect_h;
     /* 按固件 cport 0x50..0x53 送显矩形区分两套播放器窗口（同一 AVI 素材会被两者共用，
@@ -6344,15 +6358,21 @@ static void hlv_composite(uint8_t *dst) {
     }
     int fw = hlv.fw > 0 ? hlv.fw : HLV_W, fh = hlv.fh > 0 ? hlv.fh : HLV_VH;
     if (x0 < 0 || y0 < 0 || x0 + ww > HLV_W || y0 + wh > 320) return;
+    /* 预计算最近邻缩放索引：每帧 3 万+ 像素不再做 64 位除法，降低视频叠加 CPU 占用 */
+    static int map_ww = -1, map_wh = -1, map_fw = -1, map_fh = -1;
+    static uint16_t map_sx[HLV_W], map_sy[320];
+    if (map_ww != ww || map_wh != wh || map_fw != fw || map_fh != fh) {
+        for (int xx = 0; xx < ww; xx++) map_sx[xx] = (uint16_t)((xx * fw) / ww);
+        for (int yy = 0; yy < wh; yy++) map_sy[yy] = (uint16_t)((yy * fh) / wh);
+        map_ww = ww; map_wh = wh; map_fw = fw; map_fh = fh;
+    }
     for (int yy = 0; yy < wh; yy++) {
-        int sy = (yy * fh) / wh;
         uint8_t *drow = dst + ((y0 + yy) * HLV_W + x0) * 3;
-        const uint8_t *srow = hlv.rgb + (sy * fw) * 3;
+        const uint8_t *srow = hlv.rgb + (int)map_sy[yy] * fw * 3;
         for (int xx = 0; xx < ww; xx++) {
-            int sx = (xx * fw) / ww;
-            drow[xx * 3]     = srow[sx * 3];
-            drow[xx * 3 + 1] = srow[sx * 3 + 1];
-            drow[xx * 3 + 2] = srow[sx * 3 + 2];
+            const uint8_t *sp = srow + (int)map_sx[xx] * 3;
+            uint8_t *dp = drow + xx * 3;
+            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
         }
     }
 }
@@ -6395,6 +6415,7 @@ static void hlv_close(void) {
     if (hlv_waiting) fprintf(stderr, "[hlv] 等待预解码期间停止，取消请求\n");
     hlv.on = 0;
     hlv_waiting = 0;
+    ak_auto_shot_dirty = 0;
     hlv_state_write(0);
     g_vrect_w = 0; g_vrect_h = 0;
     if (hlv.fp) { fclose(hlv.fp); hlv.fp = NULL; }
@@ -6450,6 +6471,10 @@ static int fs_req_valid = 0, fs_req_idx = 0;
 static unsigned long fs_req_seq = 0, fs_done_seq = 0;
 static int fs_out_cached = 0, fs_out_frame = -1;
 static long fs_hd_last_req_ms = 0, fs_hd_last_chk_ms = 0;
+/* worker 私有常开 fd：全屏 25fps 免每帧 open/close 近 1GB 帧文件 */
+static int fs_cached_fd = -1;
+static ino_t fs_cached_ino = 0;
+static char fs_cached_path[512] = {0};
 
 static void *mvr_worker_main(void *arg) {
     (void)arg;
@@ -6470,16 +6495,30 @@ static void *mvr_worker_main(void *arg) {
             pthread_mutex_unlock(&mvr_lk);
             if (frgb[0] && dw > 0 && dh > 0 && (size_t)dw * dh * 3 <= sizeof(fs_hd_tmp)) {
                 int ridx = fi; if (fframes > 0) ridx = ridx % fframes; if (ridx < 0) ridx = 0;
-                int fd = open(frgb, O_RDONLY);
-                if (fd >= 0) {
+                /* 路径或 inode 变化（缓存文件被原子替换）都要重开，避免旧 fd 读到旧视频帧 */
+                struct stat cst;
+                if (strcmp(fs_cached_path, frgb) != 0 || stat(frgb, &cst) != 0 ||
+                    cst.st_ino != fs_cached_ino) {
+                    int nfd = open(frgb, O_RDONLY);
+                    if (fs_cached_fd >= 0) close(fs_cached_fd);
+                    fs_cached_fd = nfd;
+                    fs_cached_ino = 0;
+                    fs_cached_path[0] = 0;
+                    if (fs_cached_fd >= 0) {
+                        struct stat ost;
+                        if (fstat(fs_cached_fd, &ost) == 0) fs_cached_ino = ost.st_ino;
+                        snprintf(fs_cached_path, sizeof(fs_cached_path), "%s", frgb);
+                    }
+                }
+                if (fs_cached_fd >= 0) {
                     ssize_t want = (ssize_t)dw * dh * 3;
-                    ssize_t nrd = pread(fd, fs_hd_tmp, (size_t)want, (off_t)ridx * want);
-                    close(fd);
+                    ssize_t nrd = pread(fs_cached_fd, fs_hd_tmp, (size_t)want, (off_t)ridx * want);
                     if (nrd == want) {
                         pthread_mutex_lock(&mvr_lk);
                         if (fs_req_seq == fsq && fs_hd_ready) {
                             memcpy(fs_hd_out, fs_hd_tmp, (size_t)want);
                             fs_out_cached = 1; fs_out_frame = fi; fs_done_seq = fsq;
+                            ak_auto_shot_dirty = 1;
                         }
                         pthread_mutex_unlock(&mvr_lk);
                     }
@@ -6524,6 +6563,7 @@ static void *mvr_worker_main(void *arg) {
             mvr.last_frame = job_idx;
             mvr.cached = 1;
             mvr.on = 1;
+            ak_auto_shot_dirty = 1;
         }
         pthread_mutex_unlock(&mvr_lk);
     }
@@ -6573,6 +6613,7 @@ static void ak_orient_sync(void)
         cand = land; cnt = 1; return;
     }
     last = land; cand = land; cnt = 0;
+    ak_orient_land = land;
     mvr_orient_write(land ? 320u : 240u, land ? 240u : 320u);
 }
 
@@ -6625,27 +6666,42 @@ static void mvr_composite(uint8_t *dst) {
         else if (mvr.cached && mvr.dw > 0 && mvr.dh > 0) { src_px = mvr.rgb; sw = mvr.dw; sh = mvr.dh; }
         memset(dst, 0, 320 * 240 * 3);
         if (!src_px) { pthread_mutex_unlock(&mvr_lk); return; }
-        /* 等比铺满 320x240 横屏玻璃（与固件原生横屏一致：px=ly, py=319-lx，CSS rotate(-90deg) 后正立侧置，
-         * 用户逆时针横拿机器即正立全屏，且面板触摸坐标与视觉位置一一对应）。 */
+        /* 等比铺满 320x240 横屏玻璃：固件原生横屏帧缓冲按 320 行宽正立排列（名师讲堂等同理），
+         * 因此这里按正立写入，不再做 180° 翻转；前端 CSS rotate(-90deg) 侧置显示，
+         * 用户逆时针横拿机器即正立全屏，且面板触摸坐标与视觉位置一一对应。 */
         int maxw = 320, maxh = 240;
         int tw, th;
         if ((long long)sw * maxh <= (long long)sh * maxw) { th = maxh; tw = (int)((long long)maxh * sw / sh); }
         else { tw = maxw; th = (int)((long long)maxw * sh / sw); }
         int ox2 = (maxw - tw) / 2, oy2 = (maxh - th) / 2;
-        for (int iy = 0; iy < th; iy++) {
-            int sy = iy * sh / th; if (sy >= sh) sy = sh - 1;
-            const uint8_t *srow = src_px + sy * sw * 3;
+        /* 预计算全屏缩放/旋转索引：320x240 每帧 7.6 万像素不再做 64 位除法 */
+        static int fs_map_sw = -1, fs_map_sh = -1, fs_map_tw = -1, fs_map_th = -1;
+        static int fs_ox2 = 0, fs_oy2 = 0;
+        static uint16_t fs_sx[320], fs_sy[240];
+        if (fs_map_sw != sw || fs_map_sh != sh || fs_map_tw != tw || fs_map_th != th) {
             for (int ix = 0; ix < tw; ix++) {
-                int sx = ix * sw / tw; if (sx >= sw) sx = sw - 1;
-                int lx = 319 - (ox2 + ix), ly = 239 - (oy2 + iy);
-                uint8_t *dp = dst + (ly * 320 + lx) * 3;
-                const uint8_t *sp = srow + sx * 3;
+                int sx = ix * sw / tw; fs_sx[ix] = (uint16_t)(sx >= sw ? sw - 1 : sx);
+            }
+            for (int iy = 0; iy < th; iy++) {
+                int sy = iy * sh / th; fs_sy[iy] = (uint16_t)(sy >= sh ? sh - 1 : sy);
+            }
+            fs_ox2 = ox2; fs_oy2 = oy2;
+            fs_map_sw = sw; fs_map_sh = sh; fs_map_tw = tw; fs_map_th = th;
+        }
+        for (int iy = 0; iy < th; iy++) {
+            const uint8_t *srow = src_px + (int)fs_sy[iy] * sw * 3;
+            uint8_t *drow = dst + (fs_oy2 + iy) * 320 * 3;
+            for (int ix = 0; ix < tw; ix++) {
+                const uint8_t *sp = srow + (int)fs_sx[ix] * 3;
+                uint8_t *dp = drow + (fs_ox2 + ix) * 3;
                 dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
             }
         }
         pthread_mutex_unlock(&mvr_lk);
         return;
     }
+    /* 方向护栏：固件已切横屏而全屏状态机尚未接管时，绝不按竖屏坐标贴帧（否则整屏错位花屏） */
+    if (ak_orient_land) { pthread_mutex_unlock(&mvr_lk); return; }
     if (!mvr.on || !mvr.cached) { pthread_mutex_unlock(&mvr_lk); return; }
     if (!live_ok || (mvr.fsize && live_fsz != mvr.fsize) || mvr_vid_window_hidden_now()) { pthread_mutex_unlock(&mvr_lk); return; }
     int x0 = mvr.ox, y0 = mvr.oy, ww = mvr.dw, hh = mvr.dh;
@@ -6831,6 +6887,7 @@ static void mvr_reset_session(void) {
     fs_req_valid = 0; fs_out_cached = 0; fs_out_frame = -1;
     pthread_mutex_unlock(&mvr_lk);
     mvr.local_ready = 0; mvr.cached = 0; mvr.on = 0; mvr.last_frame = -1;
+    ak_auto_shot_dirty = 0;
     mvr.dw = 0; mvr.dh = 0; mvr.ox = 0; mvr.oy = 0;
     fs_hd_last_req_ms = 0; fs_hd_last_chk_ms = 0;
     mvr.last_req_ms = 0; mvr.last_ok_chk_ms = 0; mvr.fail_until_ms = 0; mvr.file_since_ms = 0;
@@ -6845,8 +6902,11 @@ static void mvr_release_on_hlv(void) {
     fs_hd_ready = 0; fs_hd_rgb[0] = 0; fs_hd_src[0] = 0; fs_hd_frames = 0;
     fs_req_valid = 0; fs_out_cached = 0; fs_out_frame = -1;
     pthread_mutex_unlock(&mvr_lk);
-    if (mvr_fs_land) { mvr_fs_land = 0; mvr_orient_write(240, 320); }
-    hlv_state_write(0);
+    /* orient.txt 统一由 ak_orient_sync() 跟随固件方向寄存器维护，不在此处抢写 */
+    if (mvr_fs_land) { mvr_fs_land = 0; ak_auto_shot_dirty = 1; }
+    /* hlv 接管时视频叠加仍在运行（hlv.on=1），不能把 hlv.state 清 0，
+     * 否则前端误判非视频态，退回脏带+逐帧 shot 排队导致卡顿。 */
+    if (!hlv.on) hlv_state_write(0);
 }
 static int mvr_tick(void) {
     uint32_t c_st = mvr_r32(0x306e5c30u), c_ctx = mvr_r32(0x306e5c34u);
@@ -6863,64 +6923,100 @@ static int mvr_tick(void) {
     }
     int legacy_title = mvr_title_is_mp4();
     if (legacy_title) mvr_legacy_title = 1;
-    int dir_land = (g_lcd_dir_cfg == 0xd028u);   /* 固件 LCD 方向配置=横屏全屏 */
+    int dir_land = ak_orient_land;   /* 与 orient.txt 同一稳定信号，杜绝方向先切/叠加后切的花屏窗口 */
     /* MP4 原生全屏切换（右上角全屏按钮）后：无边框全屏窗口把标题缓冲清成空串，
      * 但播放上下文 ctx 保持非 0、状态字 st 仍在 1..4、fidx 持续增长（实测核实）。
      * 退出 MP4 回桌面/停止播放时 ctx=0 或 st=0/5，绝不误判为全屏。
      * 只有旧固定标题地址（legacy_title）路径启用标题制全屏判定；C 盘心有大未来.avi
      * 这类堆标题视频走上下文模式，固件本身不切横屏全屏。 */
     {
-        /* 进入全屏不再强制要求 mvr.local_ready：用户刚打开视频就点全屏时标题已清空，
-         * 常规 vid.ok 握手（需要 " - MP4" 标题）永远进不去，local_ready 无法置 1，
-         * 导致全屏进入呈概率性。全屏有独立的 fs_vid 高清帧桥，可自行就绪。 */
+        /* 全屏进入直接跟随 ak_orient_land（固件方向寄存器已连续 4 拍稳定）与播放器上下文，
+         * 不再额外等 mvr.guest_path/vid.ok 握手，也不再另投 3 拍票：否则前端已横屏旋转而
+         * 模型仍按竖屏坐标贴帧，会出现整屏错位花屏。fs_vid 高清帧桥可随后自行就绪。 */
         int ctx_act_fs = (!legacy_title && mvr_ctx_active(c_st, c_ctx, NULL)) ? 1 : 0;
         int raw_fs = 0;
-        if (mvr_legacy_title && mvr.guest_path[0] && c_ctx != 0 && c_st >= 1 && c_st <= 4 && !legacy_title)
+        if (mvr_legacy_title && c_ctx != 0 && c_st >= 1 && c_st <= 4 && !legacy_title)
             raw_fs = 1;   /* #52 旧标题路径：无边框全屏后标题缓冲清空 */
-        else if (ctx_act_fs && dir_land && mvr.guest_path[0])
-            raw_fs = 1;   /* 上下文模式（堆标题视频）：以固件 LCD 方向配置 d028 为全屏真信号 */
-        static int fs_enter_votes = 0;
-        static long fs_first_vote_ms = 0;
+        else if (ctx_act_fs && dir_land)
+            raw_fs = 1;   /* 上下文模式（堆标题视频）：以稳定横屏方向 + 活跃播放器上下文为真信号 */
         static long fs_not_since_ms = 0;
         static int title_back_votes = 0;
         long fs_now_ms = qemu_clock_get_ms(QEMU_CLOCK_HOST);
         if (!mvr_fs_land) {
             if (raw_fs) {
-                if (fs_enter_votes == 0) fs_first_vote_ms = fs_now_ms;
-                if (fs_enter_votes < 1000) fs_enter_votes++;
-                /* 连续 3 拍，或 1.5s 内累计 3 拍（容忍标题/状态字瞬态抖动） */
-                if (fs_enter_votes >= 3 && fs_now_ms - fs_first_vote_ms <= 1500) {
-                    mvr_fs_land = 1; fs_enter_votes = 0; fs_first_vote_ms = 0;
-                    fs_not_since_ms = 0; title_back_votes = 0;
-                    mvr_orient_write(320, 240);
-                    fprintf(stderr, "[mvr] MP4 全屏横屏状态切换 -> 全屏横屏(320x240)\n");
-                } else if (fs_now_ms - fs_first_vote_ms > 1500) {
-                    fs_enter_votes = 0; fs_first_vote_ms = 0;
-                }
-            } else { fs_enter_votes = 0; fs_first_vote_ms = 0; }
+                mvr_fs_land = 1;
+                fs_not_since_ms = 0; title_back_votes = 0;
+                ak_auto_shot_dirty = 1;
+                fprintf(stderr, "[mvr] MP4 全屏横屏状态切换 -> 全屏横屏(320x240)\n");
+            }
         } else {
-            /* 退出条件：标题恢复 " - MP4" 连续 2 拍（已回窗口态），或持续 2.5s 不满足全屏特征 */
+            /* 退出条件：标题恢复 " - MP4" 连续 2 拍（已回窗口态），或方向已稳定回竖屏，
+             * 或持续 2.5s 不满足全屏特征；与 ak_orient_sync 同拍，不会在横屏期间贴竖屏帧。 */
             int title_back = legacy_title;
             int dir_back = (!mvr_legacy_title && !dir_land) ? 1 : 0;
             title_back_votes = title_back ? title_back_votes + 1 : 0;
             if (!raw_fs) { if (!fs_not_since_ms) fs_not_since_ms = fs_now_ms; }
             else fs_not_since_ms = 0;
             if (title_back_votes >= 2 || dir_back || (fs_not_since_ms && fs_now_ms - fs_not_since_ms > 2500)) {
-                mvr_fs_land = 0; fs_not_since_ms = 0; fs_enter_votes = 0;
-                fs_first_vote_ms = 0; title_back_votes = 0;
+                mvr_fs_land = 0; fs_not_since_ms = 0; title_back_votes = 0;
                 /* 复位全屏专用帧桥，防止旧高清帧串到下一次全屏或切换后的文件 */
                 pthread_mutex_lock(&mvr_lk);
                 fs_hd_ready = 0; fs_hd_rgb[0] = 0; fs_hd_src[0] = 0; fs_hd_frames = 0;
                 fs_req_valid = 0; fs_out_cached = 0; fs_out_frame = -1;
                 pthread_mutex_unlock(&mvr_lk);
                 fs_hd_last_req_ms = 0; fs_hd_last_chk_ms = 0;
-                mvr_orient_write(240, 320);
+                ak_auto_shot_dirty = 1;
                 fprintf(stderr, "[mvr] MP4 全屏横屏状态切换 -> 窗口竖屏(240x320)\n");
             }
         }
         if (mvr_fs_land) {
             mvr.last_active_ms = fs_now_ms;
             mvr_async_ensure();
+            /* 刚打开视频就点全屏时窗口态的 vid.req/vid.ok 握手尚未完成；
+             * 全屏分支提前 return 会让 fs_vid.req 带空路径，run.py 直接跳过，
+             * 高清帧桥永远不就绪。这里按上下文模式补做同一套文件导出握手。 */
+            if (!mvr.guest_path[0] || !mvr.fsize) {
+                const char *od0 = hle_outdir();
+                uint32_t fsz0 = c_ctx ? mvr_pr32(c_ctx + 0x298u) : 0;
+                if (od0 && *od0 && fsz0 >= 1024u) {
+                    if (fsz0 != mvr.cand_fsize) {
+                        mvr.cand_fsize = fsz0; mvr.cand_since_ms = fs_now_ms;
+                    } else if (fs_now_ms - mvr.cand_since_ms >= 150) {
+                        snprintf(mvr.guest_path, sizeof(mvr.guest_path), "C:\\");
+                        mvr.fsize = fsz0;
+                        fprintf(stderr, "[mvr] 全屏上下文接管视频 size=%u\n", mvr.fsize);
+                    }
+                    if (mvr.guest_path[0] && !mvr.local_ready) {
+                        if (!mvr.last_req_ms || fs_now_ms - mvr.last_req_ms >= 1000) {
+                            mvr.last_req_ms = fs_now_ms;
+                            mvr_write_req(od0);
+                        }
+                        if (!mvr.last_ok_chk_ms || fs_now_ms - mvr.last_ok_chk_ms >= 150) {
+                            mvr.last_ok_chk_ms = fs_now_ms;
+                            if (mvr_try_read_ok(od0)) {
+                                uint32_t cw[24];
+                                memset(cw, 0, sizeof(cw));
+                                cpu_memory_rw_debug(qemu_get_cpu(0), c_ctx, (uint8_t*)cw, sizeof(cw), false);
+                                int vw = (int)cw[1], vh = (int)cw[2], vfps = (int)cw[21];
+                                if (vw < 16 || vw > 4096 || vh < 16 || vh > 2160) { vw = 352; vh = 272; }
+                                if (vfps < 1 || vfps > 120) vfps = 25;
+                                mvr.fps = vfps;
+                                int maxw = 210, maxh = 156;
+                                if ((long long)vw * maxh <= (long long)vh * maxw) { mvr.dh = maxh; mvr.dw = (int)((long long)maxh * vw / vh); }
+                                else { mvr.dw = maxw; mvr.dh = (int)((long long)maxw * vh / vw); }
+                                mvr.ox = 15 + (maxw - mvr.dw) / 2;
+                                mvr.oy = 75 + (maxh - mvr.dh) / 2;
+                                mvr.local_ready = 1; mvr.file_since_ms = fs_now_ms;
+                                pthread_mutex_lock(&mvr_lk);
+                                mvr_req_gen++; mvr_req_valid = 0; mvr.last_frame = -1; mvr.cached = 0; mvr.on = 0;
+                                pthread_mutex_unlock(&mvr_lk);
+                                fs_hd_last_req_ms = 0; fs_hd_last_chk_ms = 0;
+                                fprintf(stderr, "[mvr] 全屏文件导出完成 %s\n", mvr.local_path);
+                            }
+                        }
+                    }
+                }
+            }
             /* 后台请求 310x240 全屏高清预解码，未完成前先用现有帧放大 */
             if (!fs_hd_ready) {
                 const char *od = hle_outdir();
@@ -7253,6 +7349,7 @@ static int hlv_open_asset(const char *dir, const HlvAsset *a, unsigned vw, unsig
     hlv_yuv_to_rgb(hlv.yuv);
     hlv.on = 1;
     hlv_waiting = 0;
+    ak_auto_shot_dirty = 1;
     hlv_state_write(1);
     fprintf(stderr, "[hlv] 视频桥开启 %s frames=%d fps=%d 帧%dx%d (指纹 %ux%u nf=%u ab=%u sr=%u)%s\n",
         a->name, nf, fps, fw, fh, vw, vh, vnf, vab, vsr, waited ? " [预解码完成后接入]" : "");
@@ -7425,6 +7522,7 @@ static void hlv_tick(void) {
         fread(hlv.yuv, 1, ysz, hlv.fp) == (size_t)ysz) {
         hlv.last_idx = idx;
         hlv_yuv_to_rgb(hlv.yuv);
+        ak_auto_shot_dirty = 1;
     }
 }
 

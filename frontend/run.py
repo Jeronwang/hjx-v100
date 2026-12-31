@@ -136,9 +136,22 @@ def cur_dims():
     return 240, 320
 
 
+_PNG_TLS = threading.local()
+
+
 def png_from_raw(raw, w=240, h=320):
     stride = w * 3
-    rows = b"".join(b"\x00" + raw[y * stride:(y + 1) * stride] for y in range(h))
+    # 线程局部可复用缓冲：避免每帧分配 h 个临时 bytes 再 join（全屏 320x240 时开销明显）
+    need = (stride + 1) * h
+    buf = getattr(_PNG_TLS, "buf", None)
+    if buf is None or len(buf) != need:
+        buf = bytearray(need)
+        _PNG_TLS.buf = buf
+    src = memoryview(raw)
+    for y in range(h):
+        o = y * (stride + 1)
+        buf[o] = 0
+        buf[o + 1:o + 1 + stride] = src[y * stride:(y + 1) * stride]
 
     def chunk(tag, data):
         c = struct.pack(">I", len(data)) + tag + data
@@ -146,7 +159,7 @@ def png_from_raw(raw, w=240, h=320):
 
     ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
-            + chunk(b"IDAT", zlib.compress(rows, 1)) + chunk(b"IEND", b""))
+            + chunk(b"IDAT", zlib.compress(buf, 1)) + chunk(b"IEND", b""))
 
 
 def bmp_from_raw(raw, w=240, h=320):
@@ -304,8 +317,14 @@ def latest_raw():
 
 
 def grab_raw(timeout=3.0):
-    """发 shot 并等模型发布下一帧；优先共享内存，回退 now.raw/now.ok。"""
+    """取模型最新帧；优先共享内存，回退 now.raw/now.ok。
+    视频叠加期间模型在帧号推进拍自动发布（ak_auto_shot_dirty），这里直接 seqlock 读，
+    不再发 shot 等模型下一拍，避免多路并发取帧在 shot 上排队拖慢全屏帧率。"""
     mm = _shm_open()
+    if mm is not None and video_overlay_on():
+        raw, _ = _shm_read(mm)
+        if len(raw) == FRAME_SHM_BYTES:
+            return raw
     if mm is not None:
         s1 = struct.unpack_from("<I", mm, 8)[0]
         for _ in range(50):
@@ -2394,7 +2413,8 @@ function frame(){
           if(applyRaw(res)){ if(askFull) NEEDFULL=false; }
           else NEEDFULL=true;
         } else {
-          setImg(res, undefined, true);
+          /* 视频态每帧直接是无损 PNG，跳过差分层基线初始化（省一次 getImageData） */
+          setImg(res, undefined, !VIDEOON);
         }
       }
       var cost=performance.now()-t0;
@@ -2619,6 +2639,9 @@ def raw_packet(raw, sid="0", force_full=False):
     """按 8 行一组比对客户端上次收到的帧，只打包变化的行带。
     头部 <4sIIIIII>: magic, ver, w, h, flags(1=full), band_h, nbands
     每块 <HH>: y, rows + rows*w*3 原始 RGB。无变化返回 b""。"""
+    if video_overlay_on():
+        # 视频帧几乎整屏变化，脏带比对必然超阈值改发 PNG，直接跳过省一次 230KB 扫描
+        return b""
     w, h = cur_dims()
     row = w * 3
     with RAW_SESS_LOCK:
@@ -2724,8 +2747,9 @@ class H(BaseHTTPRequestHandler):
             want_nosame = "nosame=1" in (u.query or "")
             force_full = "full=1" in (u.query or "")
             vid_hdr = "1" if video_overlay_on() else "0"
-            if "raw=1" in (u.query or ""):
+            if "raw=1" in (u.query or "") and vid_hdr != "1":
                 # 原始像素 + 脏块差分：段按 8 行一组，只回相对该客户端上次基线的变化块
+                # 视频叠加期间几乎整屏每帧变化，直接走无损 PNG，省掉脏带扫描
                 meta = {}
                 raw = shot_raw(meta=meta)
                 if not raw:
@@ -3082,6 +3106,28 @@ def _vid_find_in_vol(v, guest_path, want_size):
     return found
 
 
+def _rgb_cache_find(prefix, src_prefix, sz, dw, dh):
+    """查 work/vidcache 中已完整预解码的 RGB24 帧序列，命中则免 ffmpeg 重解码。
+    新命名按文件大小+尺寸精确定位；旧 slot 命名用同 slot 源 AVI 大小核对，兼容历史缓存。"""
+    cdir = os.path.join(HERE, 'work', 'vidcache')
+    fb = dw * dh * 3
+    if fb <= 0 or sz <= 0:
+        return '', 0
+    cand = os.path.join(cdir, '%s_%d_%dx%d.rgb' % (prefix, sz, dw, dh))
+    if os.path.isfile(cand):
+        nb = os.path.getsize(cand)
+        if nb >= fb and nb % fb == 0:
+            return cand, nb // fb
+    for slot in range(4):
+        old = os.path.join(cdir, '%s_%d_%dx%d.rgb' % (prefix, slot, dw, dh))
+        src = os.path.join(FAST, '%s_%d.avi' % (src_prefix, slot))
+        if os.path.isfile(old) and os.path.isfile(src) and os.path.getsize(src) == sz:
+            nb = os.path.getsize(old)
+            if nb >= fb and nb % fb == 0:
+                return old, nb // fb
+    return '', 0
+
+
 def fs_vid_export_loop():
     """全屏横屏专用高清预解码（独立槽位与缓存，不干扰非全屏 201x156 帧桥）。
     监听 FAST/fs_vid.req (gp\tsz\tdw\tdh)，写 FAST/fs_vid.ok。"""
@@ -3109,6 +3155,19 @@ def fs_vid_export_loop():
             key = (gp, sz, req_dw, req_dh)
             if key == done_key:
                 time.sleep(0.25); continue
+            cdir = os.path.join(HERE, 'work', 'vidcache')
+            os.makedirs(cdir, exist_ok=True)
+            # 先查磁盘缓存：重启/重复全屏时直接复用完整 RGB 帧序列，
+            # 免 ffmpeg 重解码近 1GB（此前每次进全屏都要卡十几秒）
+            rgb_p, rgb_nf = _rgb_cache_find('fsvid', 'fs_vid_src', sz, req_dw, req_dh)
+            if rgb_p:
+                ok_tmp = ok_p + '.tmp'
+                with open(ok_tmp, 'w', encoding='gbk') as kf:
+                    kf.write('%s\t%d\t%s\t%s\t%d\t%d\t%d\n' % (gp, sz, rgb_p, rgb_p, req_dw, req_dh, rgb_nf))
+                os.replace(ok_tmp, ok_p)
+                done_key = key
+                print('[fsvid] 复用全屏高清帧缓存 %s: %d 帧 (%dx%d)' % (gp, rgb_nf, req_dw, req_dh), flush=True)
+                time.sleep(0.15); continue
             v = Vol(NAND, writable=False)
             try:
                 e = _vid_find_in_vol(v, gp, sz)
@@ -3125,15 +3184,12 @@ def fs_vid_export_loop():
             tmp_p = out_p + '.tmp'
             with open(tmp_p, 'wb') as of: of.write(data)
             os.replace(tmp_p, out_p)
-            rgb_p, rgb_nf = '', 0
+            cand = os.path.join(cdir, 'fsvid_%d_%dx%d.rgb' % (sz, req_dw, req_dh))
+            tmp_rgb = cand + '.tmp.%d' % os.getpid()
             ff = os.path.join(HERE, 'bin', 'ffmpeg-static')
             if not os.path.isfile(ff) or not os.access(ff, os.X_OK):
                 ff = 'ffmpeg' if subprocess.call(['which', 'ffmpeg'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0 else None
             if ff:
-                cdir = os.path.join(HERE, 'work', 'vidcache')
-                os.makedirs(cdir, exist_ok=True)
-                cand = os.path.join(cdir, 'fsvid_%d_%dx%d.rgb' % (slot, req_dw, req_dh))
-                tmp_rgb = cand + '.tmp.%d' % os.getpid()
                 try:
                     r = subprocess.run([ff, '-v', 'error', '-y', '-i', out_p,
                                         '-vf', 'scale=%d:%d:flags=fast_bilinear' % (req_dw, req_dh),
@@ -3148,6 +3204,9 @@ def fs_vid_export_loop():
                             rgb_p, rgb_nf = cand, nf
                 except Exception as ex:
                     print('[fsvid] 高清预解码异常: %r' % (ex,), flush=True)
+            if os.path.exists(tmp_rgb):
+                try: os.unlink(tmp_rgb)
+                except OSError: pass
             ok_tmp = ok_p + '.tmp'
             with open(ok_tmp, 'w', encoding='gbk') as kf:
                 if rgb_p and rgb_nf > 0:
@@ -3380,10 +3439,13 @@ def vid_export_loop():
                         dw, dh = 201, 156
                     if dw > 210: dw = 210
                     if dh > 156: dh = 156
-                    if ff:
+                    rgb_p, rgb_nf = _rgb_cache_find('vid', 'vid_src', sz, dw, dh)
+                    if rgb_p:
+                        print('[mvr] 复用窗口码流帧缓存 %s: %d 帧 (%dx%d)' % (gp, rgb_nf, dw, dh), flush=True)
+                    elif ff:
                         cdir = os.path.join(HERE, 'work', 'vidcache')
                         os.makedirs(cdir, exist_ok=True)
-                        cand = os.path.join(cdir, 'vid_%d_%dx%d.rgb' % (slot, dw, dh))
+                        cand = os.path.join(cdir, 'vid_%d_%dx%d.rgb' % (sz, dw, dh))
                         tmp_rgb = cand + '.tmp.%d' % os.getpid()
                         r = subprocess.run([ff, '-v', 'error', '-y', '-i', out_p,
                                             '-vf', 'scale=%d:%d:flags=fast_bilinear' % (dw, dh),
