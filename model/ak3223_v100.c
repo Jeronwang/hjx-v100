@@ -6464,7 +6464,7 @@ static uint8_t mvr_bg_rgb[212 * 158 * 3];
 /* 全屏横屏独立高清帧槽：尺寸可达 320x240，与非全屏 201x156 mvr.rgb 完全隔离 */
 static uint8_t fs_hd_out[320 * 240 * 3];
 static uint8_t fs_hd_tmp[320 * 240 * 3];   /* worker 私有暂存：pread 完成后持锁整帧拷入 fs_hd_out */
-static int fs_hd_ready = 0, fs_hd_dw = 310, fs_hd_dh = 240, fs_hd_frames = 0;
+static int fs_hd_ready = 0, fs_hd_dw = 320, fs_hd_dh = 240, fs_hd_frames = 0;
 static char fs_hd_rgb[512] = {0};
 static char fs_hd_src[512] = {0};
 static int fs_req_valid = 0, fs_req_idx = 0;
@@ -6786,20 +6786,21 @@ static int mvr_title_is_mp4(void) {
     cpu_memory_rw_debug(qemu_get_cpu(0), 0x30801728u, (uint8_t*)t, 80, false);
     return strstr(t, " - MP4") != NULL;
 }
+/* 固件 MP4 播放器视频窗口固定为 4:3 原生黑框内区 (16,75,208x156)（黑框 14,74..225,231）。
+ * 片源统一缩放到该窗口铺满，避免 352x272 等略窄片源按源比例缩进后左右各多留约 5px 黑边。 */
+static void mvr_set_window_rect(void) {
+    mvr.dw = 208; mvr.dh = 156;
+    mvr.ox = 16;  mvr.oy = 75;
+}
 static void mvr_calc_rect(uint32_t ctx) {
     if (mvr.dw > 0 && mvr.dh > 0) return;
     uint32_t cw[24];
     memset(cw, 0, sizeof(cw));
     if (ctx) cpu_memory_rw_debug(qemu_get_cpu(0), ctx, (uint8_t*)cw, sizeof(cw), false);
-    int w = (int)cw[1], h = (int)cw[2], fps = (int)cw[21];
-    if (w < 16 || w > 4096 || h < 16 || h > 2160) { w = 352; h = 272; }
+    int fps = (int)cw[21];
     if (fps < 1 || fps > 120) fps = 25;
     mvr.fps = fps;
-    int maxw = 210, maxh = 156;
-    if ((long long)w * maxh <= (long long)h * maxw) { mvr.dh = maxh; mvr.dw = (int)((long long)maxh * w / h); }
-    else { mvr.dw = maxw; mvr.dh = (int)((long long)maxw * h / w); }
-    mvr.ox = 15 + (maxw - mvr.dw) / 2;
-    mvr.oy = 75 + (maxh - mvr.dh) / 2;
+    mvr_set_window_rect();
 }
 static void mvr_write_req(const char *od) {
     char rp[600], tp[600];
@@ -6836,8 +6837,8 @@ static int mvr_try_read_ok(const char *od) {
             if (access(t3 + 1, R_OK) == 0) {
                 snprintf(mvr.rgb_path, sizeof(mvr.rgb_path), "%s", t3 + 1);
                 mvr.rgb_frames = r_nf;
-                /* 若预解码尺寸与框尺寸不一致，标记稍后以预解码尺寸为准 */
-                if (r_dw > 16 && r_dh > 16) { mvr.dw = r_dw; mvr.dh = r_dh; }
+                /* 窗口尺寸恒为固件原生 208x156；仅登记帧数与路径，不按旧缓存尺寸改写框 */
+                (void)r_dw; (void)r_dh;
             }
         }
     }
@@ -6997,15 +6998,10 @@ static int mvr_tick(void) {
                                 uint32_t cw[24];
                                 memset(cw, 0, sizeof(cw));
                                 cpu_memory_rw_debug(qemu_get_cpu(0), c_ctx, (uint8_t*)cw, sizeof(cw), false);
-                                int vw = (int)cw[1], vh = (int)cw[2], vfps = (int)cw[21];
-                                if (vw < 16 || vw > 4096 || vh < 16 || vh > 2160) { vw = 352; vh = 272; }
+                                int vfps = (int)cw[21];
                                 if (vfps < 1 || vfps > 120) vfps = 25;
                                 mvr.fps = vfps;
-                                int maxw = 210, maxh = 156;
-                                if ((long long)vw * maxh <= (long long)vh * maxw) { mvr.dh = maxh; mvr.dw = (int)((long long)maxh * vw / vh); }
-                                else { mvr.dw = maxw; mvr.dh = (int)((long long)maxw * vh / vw); }
-                                mvr.ox = 15 + (maxw - mvr.dw) / 2;
-                                mvr.oy = 75 + (maxh - mvr.dh) / 2;
+                                mvr_set_window_rect();
                                 mvr.local_ready = 1; mvr.file_since_ms = fs_now_ms;
                                 pthread_mutex_lock(&mvr_lk);
                                 mvr_req_gen++; mvr_req_valid = 0; mvr.last_frame = -1; mvr.cached = 0; mvr.on = 0;
@@ -7017,7 +7013,8 @@ static int mvr_tick(void) {
                     }
                 }
             }
-            /* 后台请求 310x240 全屏高清预解码，未完成前先用现有帧放大 */
+            /* 后台请求 320x240 全屏高清预解码（与源 AVI 及横屏玻璃 1:1，左右不留黑边），
+             * 未完成前先用现有 208x156 帧等比放大 */
             if (!fs_hd_ready) {
                 const char *od = hle_outdir();
                 if (od && *od && (!fs_hd_last_req_ms || fs_now_ms - fs_hd_last_req_ms >= 2000)) {
@@ -7026,7 +7023,7 @@ static int mvr_tick(void) {
                     snprintf(rp, sizeof(rp), "%s/fs_vid.req", od);
                     snprintf(tp, sizeof(tp), "%s/fs_vid.req.tmp.%d", od, (int)getpid());
                     FILE *rf = fopen(tp, "w");
-                    if (rf) { fprintf(rf, "%s\t%u\t310\t240\n", mvr.guest_path, mvr.fsize); fclose(rf); rename(tp, rp); }
+                    if (rf) { fprintf(rf, "%s\t%u\t320\t240\n", mvr.guest_path, mvr.fsize); fclose(rf); rename(tp, rp); }
                 }
                 if (od && *od && (!fs_hd_last_chk_ms || fs_now_ms - fs_hd_last_chk_ms >= 250)) {
                     fs_hd_last_chk_ms = fs_now_ms;
@@ -7201,13 +7198,7 @@ static int mvr_tick(void) {
                 if (w < 16 || w > 4096 || h < 16 || h > 2160) { w = 352; h = 272; }
                 if (fps < 1 || fps > 120) fps = 25;
                 mvr.fps = fps;
-                /* 原生黑框 x=14..225, y=74..231；内框留边 x=15..224, y=75..230 等比适配 */
-                int maxw = 210, maxh = 156;
-                if ((long long)w * maxh <= (long long)h * maxw) { mvr.dh = maxh; mvr.dw = (int)((long long)maxh * w / h); }
-                else { mvr.dw = maxw; mvr.dh = (int)((long long)maxw * h / w); }
-                if (mvr.dw > (int)(sizeof(mvr.rgb) / (156 * 3)) && 0) mvr.dw = 210;
-                mvr.ox = 15 + (maxw - mvr.dw) / 2;
-                mvr.oy = 75 + (maxh - mvr.dh) / 2;
+                mvr_set_window_rect();
                 mvr.local_ready = 1;
                 mvr.file_since_ms = now_ms;
                 pthread_mutex_lock(&mvr_lk); mvr_req_gen++; mvr_req_valid = 0; mvr.last_frame = -1; mvr.cached = 0; mvr.on = 0; pthread_mutex_unlock(&mvr_lk);

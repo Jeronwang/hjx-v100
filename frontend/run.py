@@ -3149,8 +3149,8 @@ def fs_vid_export_loop():
             try: sz = int((rest[0] if rest else '0').strip() or '0')
             except Exception: sz = 0
             try: req_dw, req_dh = int(rest[1].strip()), int(rest[2].strip())
-            except Exception: req_dw, req_dh = 310, 240
-            if req_dw < 16 or req_dw > 320: req_dw = 310
+            except Exception: req_dw, req_dh = 320, 240
+            if req_dw < 16 or req_dw > 320: req_dw = 320
             if req_dh < 16 or req_dh > 240: req_dh = 240
             key = (gp, sz, req_dw, req_dh)
             if key == done_key:
