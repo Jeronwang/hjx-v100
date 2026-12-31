@@ -1888,7 +1888,6 @@ INDEX = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
   <button id="bfn">功能(0x2A)</button>
 </div>
 <div id="usbmask"><div id="usbbox">
-  <button id="busbclose" style="float:right;padding:3px 8px" title="只关闭文件管理窗口，USB 线保持连接">关闭 ×</button>
   <div style="font-size:15px;color:#fff;margin-bottom:2px">U 盘 · 真机 C: 盘</div>
   <div style="font-size:11px;color:#7f9aa8;margin-bottom:6px">这台模拟器在云上，所以盘在这儿给你：可以直接上传/下载/删除，跟在资源管理器里一样。</div>
   <div id="usbcwd" style="font-size:12px;color:#8fb0c0;margin-bottom:2px">/</div>
@@ -1898,7 +1897,7 @@ INDEX = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
     <button id="usbmkdirb">新建文件夹</button>
     <button id="usbup">上一级</button>
   </div>
-  <button id="busbok" style="width:100%;margin-top:10px;padding:10px;font-size:13px;color:#fff;background:#1f6f43;border-color:#2c8a58">拔线（安全删除）</button>
+  <button id="busbok" style="width:100%;margin-top:10px;padding:10px;font-size:13px" title="只关闭文件管理窗口，USB 线保持连接，不拔线">关闭窗口（不拔线）</button>
 </div></div>
 <div id="log">开机中…</div>
 <div id="sndtip">点一下这里开启声音</div>
@@ -1906,11 +1905,11 @@ INDEX = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 /* U 盘：连线与弹窗分开。
    插不插"线"由【USB 线】开关决定；线插着且设备进到 工具→U 盘 页，服务端导出卷但**不再自动弹窗**。
    插线后【优盘管理】按钮变为可按，点击才打开/关闭文件管理弹窗；关闭弹窗不拔线，
-   只有把开关拨回"拔下"或弹窗里点"拔线（安全删除）"才写回并断开。 */
+   只有把开关拨回"拔下"才写回并断开。 */
 (function(){
   var mask=document.getElementById('usbmask'),
       okb=document.getElementById('busbok'), busb=document.getElementById('busb'),
-      closeb=document.getElementById('busbclose'), on=false, busy=false;
+      on=false, busy=false;
   var listEl=document.getElementById('usblist'), cwdEl=document.getElementById('usbcwd'),
       fileEl=document.getElementById('usbfile');
   var cwd='/';
@@ -1980,16 +1979,10 @@ INDEX = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
       document.getElementById('log').textContent=j.msg||'';
     }).catch(function(){busy=false; document.getElementById('log').textContent='打开 U 盘管理失败';});
   };
-  closeb.onclick=function(){ closePanel(); };
   mask.onclick=function(e){ if(e.target===mask) closePanel(); };
-  okb.onclick=function(){
-    if(busy) return; busy=true;
-    req('/usb/cable?on=0',{method:'POST'},60000).then(function(r){return r.text()}).then(function(t){
-      busy=false; closePanel();
-      document.getElementById('log').textContent=t;
-      poll();
-    }).catch(function(){busy=false; poll();});
-  };
+  /* 面板里只保留一个"关闭窗口（不拔线）"按钮：只收起面板，USB 保持连接、卷保持接通。
+     真正拔线仍由顶部【USB】开关拨到关来触发写回。 */
+  okb.onclick=function(){ closePanel(); };
   document.getElementById('usbup').onclick=function(){
     if(cwd==='/'||cwd==='') return load('/');
     var parts=cwd.split('/').filter(Boolean); parts.pop();
