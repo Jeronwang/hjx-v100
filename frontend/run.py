@@ -398,7 +398,7 @@ def shot(timeout=3.0, fmt="png", meta=None):
 CAL_PTS = [(20, 20), (219, 20), (20, 299), (119, 159)] * 3   # 真机校准顺序：左上→右上→左下→中心
 UI_WHITE = 30000                                               # 白像素超过这个数=已经不在校准页
 PWR_LONG = 1.0                                                 # 长按电源键判定秒数（真机长按开机/关机；按用户要求缩短到 1 秒）
-pwr = {"off": False, "timer": None, "down": 0.0, "auto": False}
+pwr = {"off": False, "timer": None, "down": 0.0, "auto": False, "off_dirty": False}
 # 模型在"固件进入自动关机等待"时写下这个文件（真机此刻由 PMU 断电，模拟器照做）
 SD_FLAG = SHUTDOWN_FLAG      # 模型写在 HJX_CTLOUT（=FAST）里
 
@@ -491,6 +491,7 @@ def power_off():
     usb_state["hits"] = 0
     with lock:
         pwr["off"] = True
+        pwr["off_dirty"] = True   # 关机黑屏必须作为一次画面变化推给高 RTT 前端
         p = state.get("proc")
         if p is not None and p.poll() is None:
             p.terminate()
@@ -505,6 +506,7 @@ def power_on():
     """关机态按键 = 冷启动（真机再按开关机键就是重新开机）。"""
     pwr["off"] = False
     pwr["auto"] = False
+    pwr["off_dirty"] = False
     start_qemu()
     threading.Thread(target=calib_thread, daemon=True).start()
     print("[pwr] 开机")
@@ -2370,6 +2372,11 @@ setInterval(function(){fetch('/status',{cache:'no-store'}).then(function(r){retu
   .then(function(j){
     document.body.dataset.off=j.off?'1':'0';
     if(j.off && !wasOff){
+      /* 兜底立即清屏：高 RTT 下 /frame 只认 X-Changed=1，状态翻转先直接画黑并清差分层基线 */
+      try{
+        ictx.fillStyle='#000'; ictx.fillRect(0,0,im.width,im.height);
+        RAW_IMG=null; RAW_U32=null; NEEDFULL=true; VIDEOON=false;
+      }catch(e){}
       document.getElementById('log').textContent = j.auto
         ? '设备已按设置自动关机（真机闲置自动关机）。长按电源键 1 秒开机。'
         : '设备已关机。长按电源键 1 秒开机。';
@@ -2728,7 +2735,12 @@ class H(BaseHTTPRequestHandler):
                 return self._send(LAST.get("png") or black_screen(), "image/png", 200,
                                   {"X-Changed": "0"})
             if pwr["off"]:
-                return self._send(black_screen(), "image/png")
+                # 关机瞬间标 X-Changed=1，让公网高 RTT 分支也立即把画布刷成纯黑；
+                # 之后标 0，避免持续重复解码同一张黑屏 PNG。
+                chg = "1" if pwr.get("off_dirty") else "0"
+                pwr["off_dirty"] = False
+                return self._send(black_screen(), "image/png", 200,
+                                  {"X-Changed": chg, "X-Video": "0"})
             now = time.time()
             if not state.get("drawn") and now - state.get("boot_t0", 0) < BOOT_MAX:
                 # 开机前段：真机按键后屏幕立即亮（显示厂标），到菜单出现前一直亮。
@@ -2738,9 +2750,10 @@ class H(BaseHTTPRequestHandler):
                     state["last_probe"] = now
                     p = shot()
                     if p and frame_drawn():
+                        first = not state.get("drawn")
                         state["drawn"] = True
                         return self._send(p, "image/png", 200,
-                                          {"X-Changed": "1" if LAST["changed"] else "0"})
+                                          {"X-Changed": "1" if (first or LAST["changed"]) else "0"})
                 return self._send(white_screen(), "image/png", 200, {"X-Changed": "0"})
             # 画面一律无损 PNG：不再提供 JPEG 有损帧（历史页面即便还带 jpg=1 / bmp=1 也回 PNG）
             fmt = "png"
@@ -2945,6 +2958,7 @@ class H(BaseHTTPRequestHandler):
                         t.cancel()
                         pwr["timer"] = None
                     pwr["off"] = False          # 先同步翻掉关机态，避免紧接着的取帧又回黑屏
+                    pwr["off_dirty"] = False
                     threading.Thread(target=power_on, daemon=True).start()
                     return self._send(b"", "text/plain", 204)
                 push("pwdown")          # 真机 PMU 同时把这根脚拉低

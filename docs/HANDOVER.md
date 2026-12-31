@@ -59,3 +59,7 @@
    - 取证：逐像素量测外网 `/frame`，固件黑底内区是 `(15,74)-(225,231)` 211x158，`x=14/226`、`y=73/232` 为窗口自身 1px 深灰描边；此前视频只铺 `(16,75,208x156)`，左右/上下各留 1~2px 纯黑底，即放大截图中的细黑边。片源缓存边缘非黑，片源自带上下信箱黑边属真实像素，不改。
    - 修改（模型 `src/ak3223_v100.c` + `run.py`）：`hlv_composite()` MP4 分支与 `mvr_set_window_rect()` 统一为 `(15,74,211x158)`，保留固件 1px 描边；`vid_export_loop()` 窗口预解码默认/上限改 `(211,158)`；全屏 320x240、产品信息 `(11,86,218x154)` 不变。
    - 验证：线上（`qemu-system-arm` md5 `33ee08a59ebc2ccc81b544d5c6e53402`、`run.py` md5 `18602464e84f16cfe2f95368d5d352eb`，旧文件备份 `backups/*.20261231-191306`）外网日志 `[hlv] 叠加窗口矩形 x0=15 y0=74 w=211 h=158`，`x=15..225` 全为画面（左右额外黑边 0 px），`x=14/226` 为原生描边，连续帧变化、伴音正常，`tools/smoke.py` PASS、`/status alive=true`。
+42. **修复公网高延迟下关机不黑屏（2026-12-31 20:45，用户“现在关机的时候好像不会黑屏”）**：
+   - 根因：后端 `/frame` 关机已返回纯黑 PNG，但没带 `X-Changed` 头；前端公网高 RTT 分支只在 `X-Changed==='1'` 时 `setImg()`，于是跳过黑屏帧、画布停在关机前最后一帧（低 RTT 分支无条件 setImg，本地看不出）。
+   - 修改（仅 `run.py`）：`pwr.off_dirty` 在 `power_off()`（含固件自动关机）置 1，关机首帧 `/frame` 带 `X-Changed: 1`、`X-Video: 0` 后清标记；开机首帧同样强制 `X-Changed: 1`；`/status` 轮询 off 翻转时直接填黑画布并清 RAW 基线作兜底。
+   - 验证：线上（`run.py` md5 `9350e2b62d1d797b579946bfa828012b`，旧文件备份 `backups/run.py.20261231-204710`，`qemu-system-arm` 未变）无头浏览器强制 `RTTAVG=200`：关机 canvas min/max/mean=0（纯黑）、开机恢复 mean=209.4；低 RTT 回归同样通过，`tools/smoke.py` PASS、`/status alive=true`。
