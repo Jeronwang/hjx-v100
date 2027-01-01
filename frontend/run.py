@@ -87,6 +87,7 @@ QEMU = os.path.join(HERE, "bin", "qemu-system-arm")
 state = {"proc": None}
 lock = threading.Lock()
 shot_lock = threading.Lock()
+qemu_lock = threading.Lock()   # 拉起/重启 QEMU 串行化：防止并发 start_qemu 绕过单实例护栏叠出两个 QEMU
 
 # ---- 按键灯（蓝色）----
 # 真机按键灯由固件原生驱动：引脚 0x17 = bank0 输出锁存 +0x10 的 bit23。
@@ -489,6 +490,15 @@ def power_off():
     所以这里按硬件断电建模：先置关机态、再停 VM。已写入 NAND 的数据在 commit 时就 fwrite 落盘了，不受影响。"""
     usb_state["on"] = False
     usb_state["hits"] = 0
+    # PMU 断电后上一会话的 PCM 残流必须清掉：否则关机后 /audio 仍报 X-Au-Active: 1，
+    # 前端继续空轮询、已排程的音频也继续响，看起来像"关机了还有声音"。
+    try:
+        with open(PCM_STREAM, "wb"):
+            pass
+        with open(PCM_STATE, "w") as f:
+            f.write("0 0 120\n")
+    except OSError:
+        pass
     with lock:
         pwr["off"] = True
         pwr["off_dirty"] = True   # 关机黑屏必须作为一次画面变化推给高 RTT 前端
@@ -513,10 +523,15 @@ def power_on():
 
 
 def reboot_qemu():
-    """强制重启：直接杀掉 QEMU 进程再拉起（死机时也能用，不依赖客户机状态）"""
+    """强制重启：直接杀掉 QEMU 进程再拉起（死机时也能用，不依赖客户机状态）。
+    关机态点重启也必须把 pwr.off 翻回 False，否则 QEMU 虽已起来、/frame 却一直回黑屏，
+    界面看起来像死机；同时把 off_dirty 置 1，让高 RTT 前端把黑画布刷成开机画面。"""
     usb_state["on"] = False
     usb_state["hits"] = 0
     with lock:
+        pwr["off"] = False
+        pwr["auto"] = False
+        pwr["off_dirty"] = True
         p = state.get("proc")
         if p is not None and p.poll() is None:
             p.terminate()
@@ -564,6 +579,13 @@ def _kill_stray_qemu():
 
 
 def start_qemu():
+    """串行化拉起：shutdown/reboot 与 power_on 可能并发，若各自跑 _kill_stray_qemu()
+    后再 spawn，就会在同一份 NAND 上叠出两个 QEMU（实测 10:40:51 / 10:41:03 双实例）。"""
+    with qemu_lock:
+        return _start_qemu_locked()
+
+
+def _start_qemu_locked():
     # 白屏窗口从"按下电源键"这一刻就开始，而不是等 QEMU 进程拉起来以后：
     # 之前这两行放在函数末尾（spawn 之后 3 秒），所以按下去大约 2.5 秒画面还是黑的。
     _kill_stray_qemu()
@@ -575,7 +597,10 @@ def start_qemu():
         subprocess.check_call([sys.executable, os.path.join(HERE, "build_nand.py"), HERE])
     for p in (CTL, NOW_OK, NOW_RAW, SD_FLAG, LIGHT_STATE,
               BACKLIGHT_STATE, BANK0_STATE, BANK1_STATE,
-              PCM_STREAM, PCM_STATE, PCM_FLOW, HLV_STATE):
+              PCM_STREAM, PCM_STATE, PCM_FLOW, HLV_STATE, ORIENT,
+              os.path.join(FAST, "fs_vid.req"), os.path.join(FAST, "fs_vid.ok"),
+              os.path.join(FAST, "vid.req"), os.path.join(FAST, "vid.ok"),
+              os.path.join(FAST, "avi_win.req")):
         if os.path.exists(p):
             os.unlink(p)
     # 每次开机重建共享内存帧区（带 magic+version，尺寸固定 4KB 头 + 320x240 RGB）
@@ -647,7 +672,8 @@ def start_qemu():
 USB_VOL_BASE = 0xc600000
 USB_DIR = os.path.join(WORK, "usbdisk")
 usb_lock = threading.RLock()   # 挂载(导出卷)与拔线(写回)互斥：两者都动同一个文件夹和卷
-usb_state = {"on": False, "msg": "", "hits": 0, "cool_until": 0.0, "cable": False, "armed": False}
+usb_state = {"on": False, "msg": "", "hits": 0, "cool_until": 0.0, "cable": False, "armed": False,
+             "frame_dirty": False}
 # armed：用户是从工具页的【U 盘】图标进的（真机唯一传文件入口）。
 # 数据传输→与电脑同步 是刷机/同步入口，固件同样会拉引脚 11，但不能把卷挂成 U 盘。
 USB_ARM_PT = (200, 72)      # 工具页 U 盘图标（240x320 设备坐标）
@@ -1641,6 +1667,7 @@ def _transfer_start():
     try:
         shot(1.5)        # 抓一张"已连接"画面：冻结期间前端就盯着这一帧
         state["drawn"] = True
+        usb_state["frame_dirty"] = True   # 高 RTT 前端只认 X-Changed=1，确保必然刷到"已连接"画面
     except Exception:
         pass
     # 只在"导出这一下"冻结：真机进 U 盘模式时 CPU 并不停，是 USB 控制器接管存储，
@@ -1733,6 +1760,7 @@ def _usb_unplug():
     usb_state["cable"] = False
     usb_state["hits"] = 0
     usb_state["cool_until"] = time.time() + 8.0
+    usb_state["frame_dirty"] = True    # 退回工具页的首帧必须推给高 RTT 前端
     push("usb 0")
     time.sleep(0.9)                     # 等固件退回工具页
     usb_state["msg"] = ("已拔线，写回 %d 个变更页" % n) if n or usb_state["on"] else "USB 线已拔下"
@@ -1819,6 +1847,7 @@ def usb_watch():
 INDEX = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>好记星 V100 · 模拟器</title>
+<link rel="icon" href="data:,">
 <style>
  html,body{margin:0;height:100%;background:#10161c;color:#dfe9ee;touch-action:manipulation;-webkit-text-size-adjust:100%;
    font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
@@ -1886,7 +1915,7 @@ INDEX = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 </style></head><body>
 <div id="wrap"><canvas id="scr" width="240" height="320"></canvas></div>
 <div class="row" id="toprow">
-  <button id="bpwr" style="font-weight:700;color:#fff;background:#c0392b" title="长按 1 秒开机/关机">电源</button>
+  <button id="bpwr" style="font-weight:700;color:#fff;background:#c0392b" title="短按开机 / 长按 1 秒关机">电源</button>
   <button id="brb" title="强制重启：杀掉 QEMU 进程再拉起">重启</button>
   <label class="sw" title="相当于把 USB 数据线插到电脑上；线插着且设备进到“工具→U 盘”页，才会把盘交给电脑">
     <input type="checkbox" id="bcab"><span class="track"></span><span>USB</span>
@@ -2378,11 +2407,14 @@ setInterval(function(){fetch('/status',{cache:'no-store'}).then(function(r){retu
         RAW_IMG=null; RAW_U32=null; NEEDFULL=true; VIDEOON=false;
       }catch(e){}
       document.getElementById('log').textContent = j.auto
-        ? '设备已按设置自动关机（真机闲置自动关机）。长按电源键 1 秒开机。'
-        : '设备已关机。长按电源键 1 秒开机。';
+        ? '设备已按设置自动关机（真机闲置自动关机）。按一下电源键开机。'
+        : '设备已关机。按一下电源键开机。';
       document.getElementById('bpwr').textContent='电源';
     }
-    if(!j.off && wasOff){ document.getElementById('bpwr').textContent='电源'; }
+    if(!j.off && wasOff){
+      document.getElementById('bpwr').textContent='电源';
+      document.getElementById('log').textContent='';   /* 清掉上一轮"设备已关机"提示，别带到开机界面 */
+    }
     wasOff=!!j.off;
   }).catch(function(){});},1500);
 
@@ -2609,6 +2641,13 @@ setInterval(function(){
       var seq=parseInt(h.get('X-Au-Seq')||'0',10);
       auPreroll=parseInt(h.get('X-Au-Preroll')||'120',10)/1000;
       var nextPos=parseInt(h.get('X-Au-Pos')||'0',10);
+      var active=parseInt(h.get('X-Au-Active')||'1',10);
+      if(!active){
+        /* 断电/停止：停掉已排程的 PCM 节点，避免关机后还把队列里最后几百毫秒放完 */
+        for(var i=0;i<auNodes.length;i++){try{auNodes[i].stop();}catch(e){}}
+        auNodes=[]; auNextT=0; auPos=0; auSeq=-1; auStats.seq=-1;
+        return;
+      }
       if(seq!==auSeq){
         auSeq=seq; auStats.seq=seq;
         for(var i=0;i<auNodes.length;i++){try{auNodes[i].stop();}catch(e){}}
@@ -2726,14 +2765,17 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/frame":
             if usb_state["on"]:
                 # U 盘模式 CPU 被冻结：不能再发 shot 去等 now.ok；用冻结前最新 raw 帧出图
+                # 接管/拔线瞬间的状态变化标一次 X-Changed=1，避免公网高 RTT 下漏刷"已连接"画面
+                chg = "1" if usb_state.get("frame_dirty") else "0"
+                usb_state["frame_dirty"] = False
                 raw = LAST.get("raw")
                 if raw:
                     if LAST.get("froz_src") is not raw or not LAST.get("png"):
                         LAST["png"] = png_from_raw(raw, *cur_dims())
                         LAST["froz_src"] = raw
-                    return self._send(LAST["png"], "image/png", 200, {"X-Changed": "0"})
+                    return self._send(LAST["png"], "image/png", 200, {"X-Changed": chg})
                 return self._send(LAST.get("png") or black_screen(), "image/png", 200,
-                                  {"X-Changed": "0"})
+                                  {"X-Changed": chg})
             if pwr["off"]:
                 # 关机瞬间标 X-Changed=1，让公网高 RTT 分支也立即把画布刷成纯黑；
                 # 之后标 0，避免持续重复解码同一张黑屏 PNG。
@@ -2845,6 +2887,11 @@ class H(BaseHTTPRequestHandler):
                 b"true" if pwr["off"] else b"false",
                 b"true" if pwr["auto"] else b"false"), "application/json")
         if u.path == "/audio":
+            if pwr["off"] or state["proc"] is None or state["proc"].poll() is not None:
+                # 断电态无音频源：明确报 active=0 + seq=-1，前端据此停掉已排程的残留声音
+                return self._send(b"", "application/octet-stream", 200,
+                                  {"X-Au-Seq": "-1", "X-Au-Pos": "0",
+                                   "X-Au-Active": "0", "X-Au-Preroll": "120"})
             q = parse_qs(u.query)
             try:
                 pos = int(q.get("pos", ["0"])[0])
