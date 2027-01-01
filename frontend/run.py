@@ -516,7 +516,9 @@ def power_on():
     """关机态按键 = 冷启动（真机再按开关机键就是重新开机）。"""
     pwr["off"] = False
     pwr["auto"] = False
-    pwr["off_dirty"] = False
+    # 开机亮屏与随后第一张真实画面都必须作为"画面变化"推给高 RTT 前端：
+    # 否则画布一直停在关机黑屏，看起来像"按电源根本不开机"。
+    pwr["off_dirty"] = True
     start_qemu()
     threading.Thread(target=calib_thread, daemon=True).start()
     print("[pwr] 开机")
@@ -1912,7 +1914,7 @@ INDEX = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
  .usize{color:#6f8794;font-size:11px;white-space:nowrap}
  .udel{color:#d98a6a;padding:0 4px}
  .ubtn{display:inline-block;background:#132029;border:1px solid #2b4353;color:#9fb7c3;border-radius:8px;padding:7px 11px;font-size:12px}
-</style></head><body>
+</style></head><body data-off="0">
 <div id="wrap"><canvas id="scr" width="240" height="320"></canvas></div>
 <div class="row" id="toprow">
   <button id="bpwr" style="font-weight:700;color:#fff;background:#c0392b" title="短按开机 / 长按 1 秒关机">电源</button>
@@ -1949,7 +1951,7 @@ INDEX = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
   </div>
   <button id="busbok" style="width:100%;margin-top:10px;padding:10px;font-size:13px" title="只关闭文件管理窗口，USB 线保持连接，不拔线">关闭窗口（不拔线）</button>
 </div></div>
-<div id="log">开机中…</div>
+<div id="log"></div>
 <div id="sndtip">点一下这里开启声音</div>
 <script>
 /* U 盘：连线与弹窗分开。
@@ -2061,7 +2063,7 @@ INDEX = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
   setUI();
 })();
 var im=document.getElementById('scr'), ictx=im.getContext('2d'), down=null, downT=0, lastMove=0, moving=false;
-try{ictx.imageSmoothingEnabled=false;}catch(e){}
+try{ictx.imageSmoothingEnabled=false; ictx.fillStyle='#fff'; ictx.fillRect(0,0,im.width,im.height);}catch(e){}
 var MINPRESS=40;   /* 最短落笔时间(ms)：保证按下态被捕获；真正的最短按住由模型侧采样门限(60ms)兜底 */
 /* 换帧（画布版）：BMP/PNG 整帧仍走隐藏图解码，成功后 drawImage 到画布；
    原始像素差分包由 applyRaw 按 8 行脏带直接更新 ImageData。 */
@@ -2395,13 +2397,14 @@ function klPoll(){
   fetch('/pins',{cache:'no-store'}).then(function(r){return r.json()})
     .then(function(j){klShow(!!j.lit);}).catch(function(){});
 }
-var wasOff=false;
+var wasOff=false, VIEWGEN=0;
 setInterval(klPoll,300); klPoll();
 setInterval(function(){fetch('/status',{cache:'no-store'}).then(function(r){return r.json()})
   .then(function(j){
     document.body.dataset.off=j.off?'1':'0';
     if(j.off && !wasOff){
       /* 兜底立即清屏：高 RTT 下 /frame 只认 X-Changed=1，状态翻转先直接画黑并清差分层基线 */
+      VIEWGEN++;
       try{
         ictx.fillStyle='#000'; ictx.fillRect(0,0,im.width,im.height);
         RAW_IMG=null; RAW_U32=null; NEEDFULL=true; VIDEOON=false;
@@ -2412,8 +2415,15 @@ setInterval(function(){fetch('/status',{cache:'no-store'}).then(function(r){retu
       document.getElementById('bpwr').textContent='电源';
     }
     if(!j.off && wasOff){
+      VIEWGEN++;
       document.getElementById('bpwr').textContent='电源';
       document.getElementById('log').textContent='';   /* 清掉上一轮"设备已关机"提示，别带到开机界面 */
+      /* 与关机兜底对称：状态翻到开机就先亮屏并清差分层基线，
+         高 RTT 下即使第一张 /frame 还在路上，也不会停在关机黑屏 */
+      try{
+        ictx.fillStyle='#fff'; ictx.fillRect(0,0,im.width,im.height);
+        RAW_IMG=null; RAW_U32=null; NEEDFULL=true; VIDEOON=false;
+      }catch(e){}
     }
     wasOff=!!j.off;
   }).catch(function(){});},1500);
@@ -2432,7 +2442,7 @@ function frame(){
   if(!slow){
     if(busy2 || VINFLIGHT>0 || RAWWAIT>0){ setTimeout(frame, 20); return; }
     busy2=true;
-    var t0=performance.now();
+    var t0=performance.now(), g=VIEWGEN;
     var askFull=NEEDFULL || ((++FASTN % 240)===0);
     /* 低 RTT：原始像素 + 脏块差分（只回变化的 8 行带），本地几 KB 级别 */
     var url='/frame?t='+Date.now()+'&raw=1&nosame=1&sid='+RAW_SID+(askFull?'&full=1':'');
@@ -2447,7 +2457,7 @@ function frame(){
       return r.blob().then(function(b){return (b&&b.size>=100)?b:null;});
     }).then(function(res){
       busy2=false;
-      if(res){
+      if(res && g===VIEWGEN){
         if(res instanceof ArrayBuffer){
           if(applyRaw(res)){ if(askFull) NEEDFULL=false; }
           else NEEDFULL=true;
@@ -2478,17 +2488,17 @@ function frame(){
     var rid = ++VREQID;
     VINFLIGHT++;
     (function(rid){
-      var t0=performance.now();
+      var t0=performance.now(), g=VIEWGEN;
       var force=(TICKN%40===0)?'&full=1':'';
       req('/frame?t='+Date.now()+'&r='+rid+'&png=1&nosame=1'+force, null, 5000).then(function(r){
         var chg = r.headers.get('X-Changed')==='1';
-        VIDEOON = r.headers.get('X-Video')==='1';
+        if(g===VIEWGEN) VIDEOON = r.headers.get('X-Video')==='1';
         return r.ok ? r.blob().then(function(b){return {b:b, chg:chg};}) : {b:null, chg:false};
       }).then(function(o){
         VINFLIGHT--;
         var cost=performance.now()-t0;
         RTTAVG = RTTAVG*0.88 + cost*0.12;
-        if(o.b && o.b.size>=100 && o.chg) setImg(o.b, rid);
+        if(g===VIEWGEN && o.b && o.b.size>=100 && o.chg) setImg(o.b, rid);
       }).catch(function(){VINFLIGHT--;});
     })(rid);
   }
@@ -2794,9 +2804,13 @@ class H(BaseHTTPRequestHandler):
                     if p and frame_drawn():
                         first = not state.get("drawn")
                         state["drawn"] = True
+                        boot_chg = bool(pwr.get("off_dirty"))
+                        pwr["off_dirty"] = False
                         return self._send(p, "image/png", 200,
-                                          {"X-Changed": "1" if (first or LAST["changed"]) else "0"})
-                return self._send(white_screen(), "image/png", 200, {"X-Changed": "0"})
+                                          {"X-Changed": "1" if (first or boot_chg or LAST["changed"]) else "0"})
+                # 开机亮屏首帧也标 X-Changed=1（不在这里清 off_dirty，留给随后第一张真实帧）
+                chg = "1" if pwr.get("off_dirty") else "0"
+                return self._send(white_screen(), "image/png", 200, {"X-Changed": chg})
             # 画面一律无损 PNG：不再提供 JPEG 有损帧（历史页面即便还带 jpg=1 / bmp=1 也回 PNG）
             fmt = "png"
             want_nosame = "nosame=1" in (u.query or "")
@@ -2809,7 +2823,7 @@ class H(BaseHTTPRequestHandler):
                 raw = shot_raw(meta=meta)
                 if not raw:
                     return self._send(b"", "application/octet-stream", 503)
-                changed = bool(meta.get("changed", LAST["changed"]))
+                changed = bool(meta.get("changed", LAST["changed"])) or bool(pwr.get("off_dirty"))
                 if want_nosame and not changed and not force_full:
                     return self._send(b"", "application/octet-stream", 200,
                                       {"X-Changed": "0", "X-Video": vid_hdr, "X-Raw": "1"})
@@ -2818,6 +2832,7 @@ class H(BaseHTTPRequestHandler):
                 if not pkt:
                     return self._send(b"", "application/octet-stream", 200,
                                       {"X-Changed": "0", "X-Video": vid_hdr, "X-Raw": "1"})
+                pwr["off_dirty"] = False
                 # 整屏切换/大范围重绘的脏带包接近 230KB，公网传输要两三百毫秒；
                 # 超过阈值时改发无损 PNG（界面画面仅约 12-15KB），前端解码后把该帧作为
                 # 差分层基线（RAW_SESS 已同步到同一帧），后续小改动继续走脏带。
@@ -2833,7 +2848,9 @@ class H(BaseHTTPRequestHandler):
             img = shot(fmt=fmt, meta=meta)
             if not img:
                 return self._send(b"", "image/png", 503)
-            changed = bool(meta.get("changed", LAST["changed"]))
+            changed = bool(meta.get("changed", LAST["changed"])) or bool(pwr.get("off_dirty"))
+            if changed:
+                pwr["off_dirty"] = False
             extra = {"X-Changed": "1" if changed else "0",
                      "X-Video": vid_hdr}
             if want_nosame and not changed and not force_full:
@@ -3005,7 +3022,7 @@ class H(BaseHTTPRequestHandler):
                         t.cancel()
                         pwr["timer"] = None
                     pwr["off"] = False          # 先同步翻掉关机态，避免紧接着的取帧又回黑屏
-                    pwr["off_dirty"] = False
+                    pwr["off_dirty"] = True     # 开机亮屏首帧必须带 X-Changed=1
                     threading.Thread(target=power_on, daemon=True).start()
                     return self._send(b"", "text/plain", 204)
                 push("pwdown")          # 真机 PMU 同时把这根脚拉低
