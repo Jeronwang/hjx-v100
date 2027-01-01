@@ -124,3 +124,14 @@ ttl  = *(u32)(desc + 0x60)       // 标题 C 字符串（MP3=0x0033504D "MP3"）
 - 断电死等判据：固件 PC `0x3015BB0C` 的 `b 0x3015BB0C` 自跳连续 200 拍（5ms×200=1s）即认为 PMU 已断电；模型写 `HJX_CTLOUT/shutdown.flag` 通知前端。`sd_reported` 锁存保证本次断电只打印 `[pwr]` 并 `ak_logring_dump("shutdown-detect")` 一次（shutdown.flag 持续写供前端巡检），`ak_halt_trace()` 总 dump 上限 3 次，防止 `qemu.err` 被重复 `[haltlog]` 刷爆。
 - 前端断电回收：`HJX_V100_FAST=/run/hjx-v100-work`（systemd drop-in），`SHUTDOWN_FLAG` 与模型共用；`power_off()` 先 `SIGCONT` 解除可能的 U 盘冻结，再 `p.terminate()/p.wait(1.5)/p.kill()`，清 `state["proc"]=None`，并调用 `_find_qemu_children()`/`_kill_qemu_children()` 按 `/proc` 父子关系扫净 QEMU；`watch_shutdown()` 1 秒巡检在 `pwr.off` 为真且仍有 QEMU 子进程时补断电。
 - U 盘卷异常语义：`run.py::VolError(Exception)` 替换原 `SystemExit`（5 处：引导扇区、截断、卷满、短名、长名）；`_transfer_start()`/`_usb_unplug()` 的 `_freeze(False)` 位于 `finally`，任何异常都不会把 QEMU 留在 `SIGSTOP`；`usb_watch()`/`usb_idle_watch()` 捕 `BaseException` 后继续巡检。
+
+## 12. MP4 播放器真实文件会话、全屏方向与预解码黑边（2027-01-01）
+
+- **固件真实会话字段（V100U6.1，三次打开不同视频地址一致）**：
+  - `0x3088d560`：GBK NUL 结尾的当前播放完整路径（如 `C:\。.avi`、`C:\，.avi`）；
+  - `0x3088d152`：GBK NUL 结尾的窗口标题 `<主名> - MP4`；
+  - `0x30889b38`：u32 当前文件真实字节数（3802400 / 5249454 / 11532932）。
+  - 产品信息页内嵌 AVI（心有大未来）不使用该堆会话（上述地址为 `0x80808080`），由 `hlv` 预解码帧桥接管。
+- **失效旧判据**：`0x30801b3c`/`0x30801728` 固定地址残存产品信息页旧路径与「 - MP4」标题；`ctx+0x298` 实测是堆指针（如 `0x309501e0`），不是文件大小。旧版据此发 `vid.req`/`fs_vid.req` 恒为「心有大未来」11532932 字节，导致全屏串片与黑屏。
+- **全屏方向真信号**：固件 LCD cport idx=3 写 `0xd028`（320x240）且连续 4 拍稳定（`ak_orient_land=1`、`orient.txt=320x240`）才进入 `mvr_fs_land`；退出回 `0xd000` 与方向回退同拍。`mvr_composite` 在非横屏时绝不按 320 行宽合成，避免前端按 240 行宽读成整屏横条纹花屏。
+- **预解码素材黑边**：`hle-assets/vframes/*.yuv420` 生成时按源比例补了 Y≈16 的 letterbox 黑行/列；`hlv_detect_crop()` 跳过全黑淡入帧取有效帧交集，`hlv_composite` 只映射真实画面区铺满固件视频框（产品信息 `(11,86,218x154)`、MP4 `(15,74,211x158)`）。

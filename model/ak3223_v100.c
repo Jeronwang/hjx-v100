@@ -6362,6 +6362,7 @@ static void hle_dispatch(CPUARMState *e) {
 static struct {
     int on, fps, nframes, last_idx;
     int fw, fh;            /* 预解码帧实际宽高（不超过 240x192，与源视频等比） */
+    int cx0, cy0, cw, ch;  /* 去掉预解码 letterbox 黑边后的真实画面区（铺满固件视频框） */
     int yuv_bytes;
     long t0_ms, pause_acc_ms, last_tick_ms;
     FILE *fp;
@@ -6409,13 +6410,20 @@ static void hlv_composite(uint8_t *dst) {
     }
     int fw = hlv.fw > 0 ? hlv.fw : HLV_W, fh = hlv.fh > 0 ? hlv.fh : HLV_VH;
     if (x0 < 0 || y0 < 0 || x0 + ww > HLV_W || y0 + wh > 320) return;
+    /* 预解码素材在 ffmpeg 缩放时按源比例补过 letterbox 黑边（Y≈16）。
+       这里以素材真实有效画面区直接映射到固件视频框，铺满窗口不留上下黑边。 */
+    int cx0 = hlv.cx0, cy0 = hlv.cy0;
+    int cw = hlv.cw > 0 ? hlv.cw : fw, ch = hlv.ch > 0 ? hlv.ch : fh;
     /* 预计算最近邻缩放索引：每帧 3 万+ 像素不再做 64 位除法，降低视频叠加 CPU 占用 */
     static int map_ww = -1, map_wh = -1, map_fw = -1, map_fh = -1;
+    static int map_cx0 = -1, map_cy0 = -1, map_cw = -1, map_ch = -1;
     static uint16_t map_sx[HLV_W], map_sy[320];
-    if (map_ww != ww || map_wh != wh || map_fw != fw || map_fh != fh) {
-        for (int xx = 0; xx < ww; xx++) map_sx[xx] = (uint16_t)((xx * fw) / ww);
-        for (int yy = 0; yy < wh; yy++) map_sy[yy] = (uint16_t)((yy * fh) / wh);
+    if (map_ww != ww || map_wh != wh || map_fw != fw || map_fh != fh ||
+        map_cx0 != cx0 || map_cy0 != cy0 || map_cw != cw || map_ch != ch) {
+        for (int xx = 0; xx < ww; xx++) map_sx[xx] = (uint16_t)(cx0 + (xx * cw) / ww);
+        for (int yy = 0; yy < wh; yy++) map_sy[yy] = (uint16_t)(cy0 + (yy * ch) / wh);
         map_ww = ww; map_wh = wh; map_fw = fw; map_fh = fh;
+        map_cx0 = cx0; map_cy0 = cy0; map_cw = cw; map_ch = ch;
     }
     for (int yy = 0; yy < wh; yy++) {
         uint8_t *drow = dst + ((y0 + yy) * HLV_W + x0) * 3;
@@ -6474,12 +6482,58 @@ static void hlv_close(void) {
 
 
 /* ================= MP4 真实码流视频桥 (mvr) =================
- * 仅当固件窗口标题含 " - MP4" 且 libviddec.so 可用时接管 MP4 播放器：
- * - 当前文件来自 0x30801b3c 路径串 + ctx+0x298 文件大小，由 run.py 从 FAT 一次性导出为本地 avi；
+ * 仅当固件 MP4 播放器窗口标题含 " - MP4" 且 libviddec.so 可用时接管：
+ * - 当前文件来自 V100U6.1 播放器堆结构里的真实文件路径 0x3088d560 + 真实文件字节数 0x30889b38，
+ *   由 run.py 按精确路径从 FAT 卷一次性导出（旧版读 0x30801b3c/0x30801728 固定地址拿到的是
+ *   产品信息页残留的“心有大未来.avi”，ctx+0x298 实测是堆指针而非大小，导致全屏串片/黑屏）；
  * - 当前帧号直接读 ctx+0x78（随固件播放/暂停/快进/快退/重播真实变化）；
- * - 画面铺满原生黑底内区 (15,74,211,158)，不遮时间码/绿进度条/虚拟键；
+ * - 画面铺满原生黑底内区 (15,74,211,158)，全屏严格跟随固件方向寄存器 320x240；
  * - 不写客户机物理内存，只在抓屏输出端合成；暂停复用缓存帧零解码，停止露出原生 CD 皮肤。 */
 #ifndef _WIN32
+/* V100U6.1 固件真实 MP4 播放器会话字段（实机内存取证，三次打开不同视频地址一致）：
+ *   0x3088d560  GBK NUL 结尾完整路径 "C:\xxx.avi"
+ *   0x3088d152  GBK NUL 结尾窗口标题 "xxx.avi - MP4"
+ *   0x30889b38  u32 当前文件大小（字节）
+ * 产品信息页内嵌 AVI 不经过该堆会话（这些地址为 0x80808080），由 hlv 桥接管。 */
+#define MVR_PATH_PA  0x3088d560u
+#define MVR_TITLE_PA 0x3088d152u
+#define MVR_FSIZE_PA 0x30889b38u
+static uint32_t mvr_pa32(uint32_t pa) {
+    uint32_t v = 0;
+    cpu_physical_memory_read((hwaddr)pa, &v, 4);
+    return v;
+}
+static int mvr_pa_str(uint32_t pa, char *out, size_t cap) {
+    uint8_t b[256];
+    cpu_physical_memory_read((hwaddr)pa, b, sizeof(b));
+    size_t n = 0;
+    while (n < sizeof(b) - 1 && b[n] != 0) {
+        if (b[n] < 0x20 || b[n] == 0x7f) return 0;
+        n++;
+    }
+    if (n < 7 || n >= cap) return 0;
+    memcpy(out, b, n);
+    out[n] = 0;
+    return 1;
+}
+static uint32_t mvr_file_size(void) {
+    uint32_t fs = mvr_pa32(MVR_FSIZE_PA);
+    return (fs >= 1024u && fs <= 0x40000000u) ? fs : 0;
+}
+static int mvr_title_is_mp4_addr(uint32_t pa) {
+    char t[256];
+    if (!mvr_pa_str(pa, t, sizeof(t))) return 0;
+    return strstr(t, " - MP4") != NULL;
+}
+static int mvr_read_vpath(char *out, size_t cap) {
+    if (!mvr_pa_str(MVR_PATH_PA, out, cap)) return 0;
+    if (out[1] != ':' || (out[2] != '\\' && out[2] != '/')) return 0;
+    size_t n = strlen(out);
+    const char *ext = out + n - 4;
+    return (strcasecmp(ext, ".avi") == 0 || strcasecmp(ext, ".mp4") == 0 ||
+            strcasecmp(ext, ".mpg") == 0 || strcasecmp(ext, ".wmv") == 0);
+}
+
 typedef int (*mvr_get_fn)(const char *, int, int, int, int, void *);
 static struct {
     void *dll;
@@ -6633,8 +6687,7 @@ static uint32_t mvr_r32(uint32_t va) {
     return v;
 }
 static int mvr_is_on(void) { return (mvr.on && mvr.cached); }
-static int mvr_fs_land = 0;   /* MP4 原生全屏态（无边框窗口标题清空但 ctx 仍存活播放） */
-static int mvr_legacy_title = 0;  /* 本次会话是否在旧固定标题地址见过 " - MP4"（仅该路径支持标题制全屏判定） */
+static int mvr_fs_land = 0;   /* MP4 原生全屏态（严格跟随固件方向寄存器 0xd028） */
 static void mvr_orient_write(unsigned w, unsigned h) {
     const char *dir = ak_env("HJX_CTLOUT");
     if (!dir || !*dir) return;
@@ -6682,10 +6735,12 @@ static int mvr_live_now(uint32_t *fsize_out) {
     if (ctx < 0x30000000u || ctx >= 0x31000000u || (ctx & 3u)) return 0;
     uint32_t w = mvr_pr32(ctx + 4u), h = mvr_pr32(ctx + 8u);
     uint32_t fcc = mvr_pr32(ctx + 0x10u), fps = mvr_pr32(ctx + 0x54u);
-    uint32_t nf = mvr_pr32(ctx + 0x74u), fs = mvr_pr32(ctx + 0x298u);
+    uint32_t nf = mvr_pr32(ctx + 0x74u), fs = mvr_file_size();
+    char gp[256];
+    if (!mvr_read_vpath(gp, sizeof(gp))) return 0;
     if (w < 16 || w > 4096 || h < 16 || h > 2160) return 0;
     if (fps < 1 || fps > 120 || nf < 2 || nf > 20000000u) return 0;
-    if (fs < 1024u || fs > 0x40000000u) return 0;
+    if (!fs) return 0;
     for (int i = 0; i < 4; i++) {
         unsigned char c = (unsigned char)(fcc >> (8 * i));
         if (c < 0x20 || c > 0x7e) return 0;
@@ -6710,7 +6765,9 @@ static void mvr_composite(uint8_t *dst) {
     int live_ok = mvr_live_now(&live_fsz);
     pthread_mutex_lock(&mvr_lk);
     if (mvr_fs_land) {
-        if (ak_env("HJX_FS_NAKED")) { pthread_mutex_unlock(&mvr_lk); return; }
+        /* 全屏按 320 行宽写入，必须严格跟随固件方向寄存器（orient.txt=320x240）。
+           方向未切/已回竖屏时绝不按 320 行宽合成，否则前端按 240 行宽读成整屏条纹花屏。 */
+        if (ak_env("HJX_FS_NAKED") || !ak_orient_land) { pthread_mutex_unlock(&mvr_lk); return; }
         const uint8_t *src_px = NULL;
         int sw = 0, sh = 0;
         if (fs_out_cached && fs_hd_ready) { src_px = fs_hd_out; sw = fs_hd_dw; sh = fs_hd_dh; }
@@ -6810,32 +6867,8 @@ found_dll:
     fprintf(stderr, "[mvr] libviddec 真实码流解码器已加载\n");
     return 1;
 }
-/* 0x30801b3c 会被固件临时借用打印 hex 等字符串（如 "00dc"），必须与标题里的文件主名交叉核对 */
-static int mvr_valid_vpath(const char *g, const char *title) {
-    size_t n = strlen(g);
-    if (n < 8 || n > 230) return 0;
-    if (g[1] != ':' || (g[2] != '\\' && g[2] != '/')) return 0;
-    for (size_t i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)g[i];
-        if (c < 32 || c == 127) return 0;
-    }
-    const char *ext = g + n - 4;
-    if (!(strcasecmp(ext, ".avi") == 0 || strcasecmp(ext, ".mp4") == 0 ||
-          strcasecmp(ext, ".mpg") == 0 || strcasecmp(ext, ".wmv") == 0)) return 0;
-    const char *base = strrchr(g, '\\');
-    if (!base) base = strrchr(g, '/');
-    base = base ? base + 1 : g;
-    size_t bl = strlen(base);
-    if (bl < 5 || bl >= 200) return 0;
-    char stem[200];
-    memcpy(stem, base, bl - 4); stem[bl - 4] = 0;
-    (void)stem; return title && strstr(title, " - MP4") != NULL;
-}
 static int mvr_title_is_mp4(void) {
-    char t[96];
-    memset(t, 0, sizeof(t));
-    cpu_memory_rw_debug(qemu_get_cpu(0), 0x30801728u, (uint8_t*)t, 80, false);
-    return strstr(t, " - MP4") != NULL;
+    return mvr_title_is_mp4_addr(MVR_TITLE_PA);
 }
 /* 固件 MP4 播放器黑底内区实测为 (15,74)-(225,231) 211x158（外沿 x=14/226、y=73/232
  * 是窗口 1px 深灰描边）。片源统一缩放铺满整个黑底内区，既不留模拟器黑边，
@@ -6921,11 +6954,13 @@ static int mvr_ctx_active(uint32_t st, uint32_t ctx, uint32_t *fsize_out) {
     if (st < 1 || st > 4) return 0;
     if (ctx < 0x30000000u || ctx >= 0x31000000u || (ctx & 3u)) return 0;
     uint32_t w = mvr_r32(ctx + 4u), h = mvr_r32(ctx + 8u), fcc = mvr_r32(ctx + 0x10u);
-    uint32_t fps = mvr_r32(ctx + 0x54u), nf = mvr_r32(ctx + 0x74u), fs = mvr_r32(ctx + 0x298u);
+    uint32_t fps = mvr_r32(ctx + 0x54u), nf = mvr_r32(ctx + 0x74u), fs = mvr_file_size();
+    char gp[256];
+    if (!mvr_read_vpath(gp, sizeof(gp))) return 0;
     if (w < 16 || w > 4096 || h < 16 || h > 2160) return 0;
     if (fps < 1 || fps > 120) return 0;
     if (nf < 2 || nf > 20000000u) return 0;
-    if (fs < 1024u || fs > 0x40000000u) return 0;
+    if (!fs) return 0;
     for (int i = 0; i < 4; i++) {
         unsigned char c = (unsigned char)(fcc >> (8 * i));
         if (c < 0x20 || c > 0x7e) return 0;
@@ -6975,43 +7010,30 @@ static int mvr_tick(void) {
         }
     }
     int legacy_title = mvr_title_is_mp4();
-    if (legacy_title) mvr_legacy_title = 1;
     int dir_land = ak_orient_land;   /* 与 orient.txt 同一稳定信号，杜绝方向先切/叠加后切的花屏窗口 */
-    /* MP4 原生全屏切换（右上角全屏按钮）后：无边框全屏窗口把标题缓冲清成空串，
-     * 但播放上下文 ctx 保持非 0、状态字 st 仍在 1..4、fidx 持续增长（实测核实）。
-     * 退出 MP4 回桌面/停止播放时 ctx=0 或 st=0/5，绝不误判为全屏。
-     * 只有旧固定标题地址（legacy_title）路径启用标题制全屏判定；C 盘心有大未来.avi
-     * 这类堆标题视频走上下文模式，固件本身不切横屏全屏。 */
+    /* MP4 原生全屏切换（右上角全屏按钮）后固件把方向寄存器 cport idx=3 写成 0xd028（320x240），
+     * 播放器上下文 ctx 保持活跃、fidx 持续增长。以「稳定横屏方向 + 真实文件会话」为唯一真信号，
+     * 绝不在固件方向仍为竖屏时按 320 行宽合成（否则 orient.txt=240x320 会把横屏帧读成条纹花屏）。
+     * 退出 MP4 回桌面/停止播放时方向回 0xd000，与 ak_orient_sync 同拍退回竖屏。 */
     {
-        /* 全屏进入直接跟随 ak_orient_land（固件方向寄存器已连续 4 拍稳定）与播放器上下文，
-         * 不再额外等 mvr.guest_path/vid.ok 握手，也不再另投 3 拍票：否则前端已横屏旋转而
-         * 模型仍按竖屏坐标贴帧，会出现整屏错位花屏。fs_vid 高清帧桥可随后自行就绪。 */
-        int ctx_act_fs = (!legacy_title && mvr_ctx_active(c_st, c_ctx, NULL)) ? 1 : 0;
-        int raw_fs = 0;
-        if (mvr_legacy_title && c_ctx != 0 && c_st >= 1 && c_st <= 4 && !legacy_title)
-            raw_fs = 1;   /* #52 旧标题路径：无边框全屏后标题缓冲清空 */
-        else if (ctx_act_fs && dir_land)
-            raw_fs = 1;   /* 上下文模式（堆标题视频）：以稳定横屏方向 + 活跃播放器上下文为真信号 */
+        int ctx_act_fs = mvr_ctx_active(c_st, c_ctx, NULL) ? 1 : 0;
+        int raw_fs = (ctx_act_fs && dir_land) ? 1 : 0;
         static long fs_not_since_ms = 0;
-        static int title_back_votes = 0;
         long fs_now_ms = qemu_clock_get_ms(QEMU_CLOCK_HOST);
         if (!mvr_fs_land) {
             if (raw_fs) {
                 mvr_fs_land = 1;
-                fs_not_since_ms = 0; title_back_votes = 0;
+                fs_not_since_ms = 0;
                 ak_auto_shot_dirty = 1;
                 fprintf(stderr, "[mvr] MP4 全屏横屏状态切换 -> 全屏横屏(320x240)\n");
             }
         } else {
-            /* 退出条件：标题恢复 " - MP4" 连续 2 拍（已回窗口态），或方向已稳定回竖屏，
-             * 或持续 2.5s 不满足全屏特征；与 ak_orient_sync 同拍，不会在横屏期间贴竖屏帧。 */
-            int title_back = legacy_title;
-            int dir_back = (!mvr_legacy_title && !dir_land) ? 1 : 0;
-            title_back_votes = title_back ? title_back_votes + 1 : 0;
+            /* 退出条件：固件方向已稳定回竖屏，或持续 2.5s 不满足全屏特征；
+             * 与 ak_orient_sync 同拍，不会在横屏期间贴竖屏帧。 */
             if (!raw_fs) { if (!fs_not_since_ms) fs_not_since_ms = fs_now_ms; }
             else fs_not_since_ms = 0;
-            if (title_back_votes >= 2 || dir_back || (fs_not_since_ms && fs_now_ms - fs_not_since_ms > 2500)) {
-                mvr_fs_land = 0; fs_not_since_ms = 0; title_back_votes = 0;
+            if (!dir_land || (fs_not_since_ms && fs_now_ms - fs_not_since_ms > 2500)) {
+                mvr_fs_land = 0; fs_not_since_ms = 0;
                 /* 复位全屏专用帧桥，防止旧高清帧串到下一次全屏或切换后的文件 */
                 pthread_mutex_lock(&mvr_lk);
                 fs_hd_ready = 0; fs_hd_rgb[0] = 0; fs_hd_src[0] = 0; fs_hd_frames = 0;
@@ -7027,10 +7049,10 @@ static int mvr_tick(void) {
             mvr_async_ensure();
             /* 刚打开视频就点全屏时窗口态的 vid.req/vid.ok 握手尚未完成；
              * 全屏分支提前 return 会让 fs_vid.req 带空路径，run.py 直接跳过，
-             * 高清帧桥永远不就绪。这里按上下文模式补做同一套文件导出握手。 */
+             * 高清帧桥永远不就绪。这里按同一套真实路径/大小补做文件导出握手。 */
             if (!mvr.guest_path[0] || !mvr.fsize) {
                 const char *od0 = hle_outdir();
-                uint32_t fsz0 = c_ctx ? mvr_pr32(c_ctx + 0x298u) : 0;
+                uint32_t fsz0 = mvr_file_size();
                 if (od0 && *od0 && fsz0 >= 1024u) {
                     if (fsz0 != mvr.cand_fsize) {
                         mvr.cand_fsize = fsz0; mvr.cand_since_ms = fs_now_ms;
@@ -7166,69 +7188,46 @@ static int mvr_tick(void) {
         mvr_dbg(st, ctx, legacy_title, "stop_or_bad_st");
         return 1;
     }
-    uint32_t fsize = mvr_r32(ctx + 0x298u);
-    char gpath[256], title[96];
-    memset(gpath, 0, sizeof(gpath)); memset(title, 0, sizeof(title));
+    uint32_t fsize = mvr_file_size();
+    char gpath[256] = {0}, title[96] = {0};
     long now_ms = qemu_clock_get_ms(QEMU_CLOCK_HOST);
     mvr.last_active_ms = now_ms;
 
-    if (legacy_title) {
-        cpu_memory_rw_debug(qemu_get_cpu(0), 0x30801b3cu, (uint8_t*)gpath, 240, false);
-        cpu_memory_rw_debug(qemu_get_cpu(0), 0x30801728u, (uint8_t*)title, 80, false);
-        if (!mvr.guest_path[0]) {
-            if (mvr_valid_vpath(gpath, title) && fsize > 0) {
-                if (strcmp(gpath, mvr.cand_path) != 0 || fsize != mvr.cand_fsize) {
-                    snprintf(mvr.cand_path, sizeof(mvr.cand_path), "%s", gpath);
-                    mvr.cand_fsize = fsize;
-                    mvr.cand_since_ms = now_ms;
-                } else if (now_ms - mvr.cand_since_ms >= 150) {
-                    snprintf(mvr.guest_path, sizeof(mvr.guest_path), "%s", mvr.cand_path);
-                    mvr.fsize = fsize;
-                    fprintf(stderr, "[mvr] MP4 打开文件 %s (size=%u)\n", mvr.guest_path, mvr.fsize);
-                }
-            }
-            if (!mvr.guest_path[0]) {
-                if (ak_env("HJX_MVR_DEBUG")) {
-                    static long last_np_log = 0;
-                    if (now_ms - last_np_log > 1500) { last_np_log = now_ms; fprintf(stderr, "[mvr-np] 待打开 gpath='%s' title='%s' fsize=%u st=%u\n", gpath, title, fsize, st); }
-                }
-                mvr.on = 0; return 1;
-            }
-        } else if (mvr_valid_vpath(gpath, title) &&
-                   (strcmp(gpath, mvr.guest_path) != 0 || fsize != mvr.fsize) && fsize > 0) {
-            /* 新文件必须连续稳定 150ms 才切换，切换完成前继续播旧文件 */
-            if (strcmp(gpath, mvr.cand_path) != 0 || fsize != mvr.cand_fsize) {
-                snprintf(mvr.cand_path, sizeof(mvr.cand_path), "%s", gpath);
-                mvr.cand_fsize = fsize;
-                mvr.cand_since_ms = now_ms;
-            } else if (now_ms - mvr.cand_since_ms >= 150) {
-                snprintf(mvr.guest_path, sizeof(mvr.guest_path), "%s", mvr.cand_path);
-                mvr.fsize = fsize;
-                mvr_reset_session();
-                fprintf(stderr, "[mvr] MP4 切换文件 %s (size=%u)\n", mvr.guest_path, mvr.fsize);
+    /* 固件真实文件路径/大小直接来自播放器堆会话，不再依赖已失效的 0x30801b3c/0x30801728
+       残留标题，也不再把 ctx+0x298（实测堆指针 0x309501e0）误当文件大小。 */
+    int vpath_ok = mvr_read_vpath(gpath, sizeof(gpath));
+    (void)mvr_pa_str(MVR_TITLE_PA, title, sizeof(title));
+    if (!vpath_ok || !fsize) {
+        if (mvr.on) {
+            pthread_mutex_lock(&mvr_lk); mvr.on = 0; pthread_mutex_unlock(&mvr_lk);
+            if (!hlv.on) hlv_state_write(0);
+        }
+        if (ak_env("HJX_MVR_DEBUG")) {
+            static long last_np_log = 0;
+            if (now_ms - last_np_log > 1500) {
+                last_np_log = now_ms;
+                fprintf(stderr, "[mvr-np] 待接管 gpath='%s' title='%s' fsize=%u st=%u\n", gpath, title, fsize, st);
             }
         }
-    } else {
-        /* 上下文模式：固件把标题/路径放在堆上（旧固定地址全 0xEE 未初始化），无法按标题判定。
-         * 改为以播放器上下文里的文件大小为键，占位路径 "C:\" 交给 run.py 的
-         * _vid_find_in_vol 按精确大小在根/一级目录定位真实文件。 */
-        if (fsize != mvr.cand_fsize) {
-            mvr.cand_fsize = fsize;
-            mvr.cand_since_ms = now_ms;
-        } else if (now_ms - mvr.cand_since_ms >= 150 &&
-                   (strcmp(mvr.guest_path, "C:\\") != 0 || mvr.fsize != fsize)) {
-            snprintf(mvr.guest_path, sizeof(mvr.guest_path), "C:\\");
-            mvr.fsize = fsize;
-            mvr_reset_session();
-            fprintf(stderr, "[mvr] 播放器上下文接管视频 size=%u\n", fsize);
+        mvr.on = 0; return 1;
+    }
+    if (strcmp(gpath, mvr.cand_path) != 0 || fsize != mvr.cand_fsize) {
+        snprintf(mvr.cand_path, sizeof(mvr.cand_path), "%s", gpath);
+        mvr.cand_fsize = fsize;
+        mvr.cand_since_ms = now_ms;
+    } else if (now_ms - mvr.cand_since_ms >= 150 &&
+               (strcmp(gpath, mvr.guest_path) != 0 || fsize != mvr.fsize)) {
+        snprintf(mvr.guest_path, sizeof(mvr.guest_path), "%s", gpath);
+        mvr.fsize = fsize;
+        mvr_reset_session();
+        fprintf(stderr, "[mvr] MP4 真实文件接管 %s (size=%u)\n", mvr.guest_path, mvr.fsize);
+    }
+    if (!mvr.guest_path[0] || mvr.fsize != fsize) {
+        if (ak_env("HJX_MVR_DEBUG")) {
+            static long last_ctx_log = 0;
+            if (now_ms - last_ctx_log > 1500) { last_ctx_log = now_ms; fprintf(stderr, "[mvr-ctx] 待接管 ctx=%08x fsize=%u st=%u\n", ctx, fsize, st); }
         }
-        if (!mvr.guest_path[0] || mvr.fsize != fsize) {
-            if (ak_env("HJX_MVR_DEBUG")) {
-                static long last_ctx_log = 0;
-                if (now_ms - last_ctx_log > 1500) { last_ctx_log = now_ms; fprintf(stderr, "[mvr-ctx] 待接管 ctx=%08x fsize=%u st=%u\n", ctx, fsize, st); }
-            }
-            mvr.on = 0; return 1;
-        }
+        mvr.on = 0; return 1;
     }
 
     const char *od = hle_outdir();
@@ -7367,6 +7366,63 @@ static int hlv_scan_asset(const char *dir, unsigned vw, unsigned vh, unsigned vf
     return 1;
 }
 
+/* 预解码素材在缩放到 240x192 时按源比例补了 Y≈16 的 letterbox 黑边。
+   取首帧和靠前若干帧的并集测出真实画面区，让 hlv_composite 把它铺满固件视频框；
+   不改写素材文件，也不引入前端启发式——只是还原预解码时人为加上的黑边。 */
+static void hlv_detect_crop(uint8_t *yuv, int fw, int fh, int ysz, FILE *f, int nf,
+                            int *ox, int *oy, int *ow, int *oh)
+{
+    int maxpad = (fw < fh ? fw : fh) / 3;
+    int y0 = 0, y1 = fh - 1, x0 = 0, x1 = fw - 1, valid = 0;
+    static uint8_t probe[HLV_YUV_MAX];
+    int probes[3] = { 0, nf > 10 ? 10 : nf - 1, nf > 40 ? 40 : nf - 1 };
+    for (int p = 0; p < 3; p++) {
+        if (p > 0 && probes[p] == probes[p - 1]) continue;
+        if (fseek(f, (long)probes[p] * ysz, SEEK_SET) != 0 ||
+            fread(probe, 1, ysz, f) != (size_t)ysz) continue;
+        const uint8_t *Y = probe;
+        int py0 = 0, py1 = fh - 1, px0 = 0, px1 = fw - 1;
+        while (py0 < maxpad) {
+            unsigned s = 0;
+            for (int x = 0; x < fw; x++) s += Y[py0 * fw + x];
+            if (s * 2u > (unsigned)fw * 35u) break;
+            py0++;
+        }
+        while (py1 > fh - 1 - maxpad) {
+            unsigned s = 0;
+            for (int x = 0; x < fw; x++) s += Y[py1 * fw + x];
+            if (s * 2u > (unsigned)fw * 35u) break;
+            py1--;
+        }
+        while (px0 < maxpad) {
+            unsigned s = 0;
+            for (int y = 0; y < fh; y++) s += Y[y * fw + px0];
+            if (s * 2u > (unsigned)fh * 35u) break;
+            px0++;
+        }
+        while (px1 > fw - 1 - maxpad) {
+            unsigned s = 0;
+            for (int y = 0; y < fh; y++) s += Y[y * fw + px1];
+            if (s * 2u > (unsigned)fh * 35u) break;
+            px1--;
+        }
+        /* 跳过片头全黑淡入帧；只对真正有画面的帧取交集，避免整帧退回 */
+        if (py1 - py0 + 1 < fh / 2 || px1 - px0 + 1 < fw / 2) continue;
+        if (!valid++) { y0 = py0; y1 = py1; x0 = px0; x1 = px1; }
+        else {
+            if (py0 > y0) y0 = py0;
+            if (py1 < y1) y1 = py1;
+            if (px0 > x0) x0 = px0;
+            if (px1 < x1) x1 = px1;
+        }
+    }
+    if (!valid || x1 - x0 + 1 < fw / 2 || y1 - y0 + 1 < fh / 2) {
+        *ox = 0; *oy = 0; *ow = fw; *oh = fh;
+        return;
+    }
+    *ox = x0; *oy = y0; *ow = x1 - x0 + 1; *oh = y1 - y0 + 1;
+}
+
 static int hlv_open_asset(const char *dir, const HlvAsset *a, unsigned vw, unsigned vh,
                           unsigned vfps, unsigned vnf, unsigned vab, unsigned vsr,
                           long t0_ms, int waited)
@@ -7386,6 +7442,9 @@ static int hlv_open_asset(const char *dir, const HlvAsset *a, unsigned vw, unsig
     if (nf <= 0) { fclose(f); return 0; }
     hlv.fp = f; hlv.nframes = nf; hlv.fps = fps;
     hlv.fw = fw; hlv.fh = fh; hlv.yuv_bytes = ysz;
+    hlv_detect_crop(hlv.yuv, fw, fh, ysz, f, nf,
+                    &hlv.cx0, &hlv.cy0, &hlv.cw, &hlv.ch);
+    rewind(f);
     hlv.last_idx = 0; hlv.pause_acc_ms = 0; hlv.last_tick_ms = 0;
     hlv.t0_ms = t0_ms;
     if (fread(hlv.yuv, 1, ysz, f) != (size_t)ysz) { fclose(f); hlv.fp = NULL; return 0; }
@@ -7394,8 +7453,9 @@ static int hlv_open_asset(const char *dir, const HlvAsset *a, unsigned vw, unsig
     hlv_waiting = 0;
     ak_auto_shot_dirty = 1;
     hlv_state_write(1);
-    fprintf(stderr, "[hlv] 视频桥开启 %s frames=%d fps=%d 帧%dx%d (指纹 %ux%u nf=%u ab=%u sr=%u)%s\n",
-        a->name, nf, fps, fw, fh, vw, vh, vnf, vab, vsr, waited ? " [预解码完成后接入]" : "");
+    fprintf(stderr, "[hlv] 视频桥开启 %s frames=%d fps=%d 帧%dx%d 有效区%d,%d %dx%d (指纹 %ux%u nf=%u ab=%u sr=%u)%s\n",
+        a->name, nf, fps, fw, fh, hlv.cx0, hlv.cy0, hlv.cw, hlv.ch,
+        vw, vh, vnf, vab, vsr, waited ? " [预解码完成后接入]" : "");
     return 1;
 }
 
@@ -7416,13 +7476,9 @@ static void hlv_write_req(unsigned vw, unsigned vh, unsigned vfps, unsigned vnf,
 
 static void hlv_open_now(void) {
     if (ak_env("HJX_NO_HLV")) return;
-    {
-        char wtitle[96]; memset(wtitle, 0, sizeof(wtitle));
-        cpu_memory_rw_debug(qemu_get_cpu(0), 0x30801728u, (uint8_t*)wtitle, 80, false);
-        if (strstr(wtitle, " - MP4")) {
-            fprintf(stderr, "[hlv] MP4 播放器窗口跳过预解码帧桥，统一走 mvr 真实码流解码\n");
-            return;
-        }
+    if (mvr_title_is_mp4()) {
+        fprintf(stderr, "[hlv] MP4 播放器窗口跳过预解码帧桥，统一走 mvr 真实码流解码\n");
+        return;
     }
     const char *dir = hle_assets();
     if (!dir || !*dir) return;
@@ -7503,8 +7559,8 @@ static void ak_probe_tick(void)
     if (ctx >= 0x30000000u && ctx < 0x32000000u) PRD(ctx + 0x78u, &fidx, 4);
     PRD(0x306e57a0u, gs, 16);
     char title[82]={0}, gpath[242]={0};
-    PRD(0x30801728u, title, 80);
-    PRD(0x30801b3cu, gpath, 240);
+    PRD(MVR_TITLE_PA, title, 80);
+    PRD(MVR_PATH_PA, gpath, 240);
     for (int i=0;i<80 && title[i];i++) if (title[i]<32 || title[i]>126) title[i]='.';
     for (int i=0;i<240 && gpath[i];i++) if (gpath[i]<32 || gpath[i]>126) gpath[i]='.';
     snprintf(path, sizeof(path), "%s/probe.txt", od);
@@ -7545,10 +7601,16 @@ static void hlv_tick(void) {
             }
         }
     }
+    /* 先按固件真实路径/大小让 mvr 判定是否接管 MP4 播放器：
+       打开瞬间 hlv_open_now 可能早于标题写入而抢先开启，若此时不主动让位，
+       hlv.on 会一直为真、mvr_tick 永远得不到执行，旧预解码素材（带 letterbox 黑边）
+       就会锁死窗口。mvr_tick 返回 1 表示当前属于 MP4 播放器/全屏会话。 */
+    if (mvr_tick()) {
+        if (hlv.on) hlv_close();
+        return;
+    }
     if (hlv.on) {
         mvr_release_on_hlv();   /* 片头素材接管时清 mvr 残留；固件不触发新的 avi_play 前不改走 mvr */
-    } else if (mvr_tick()) {
-        return;
     }
     if (!hlv.on || !hlv.fp) return;
     long now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
