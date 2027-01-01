@@ -53,6 +53,8 @@ ORIENT = os.path.join(FAST, "orient.txt")
 #   - usbwait 读不到 → 进了 U 盘页也不接管存储，文件面板永远不弹
 #   - nandreload 写错地方 → 拔线后设备不重读卷，新文件要重启才看得见
 USB_WAIT = os.path.join(FAST, "usbwait.txt")
+# 机身侧面 HOLD 拨动开关位置：由模型按 bank0 +0x00C bit9 的真实输入电平写出
+HOLD_STATE = os.path.join(FAST, "hold.state")
 SHUTDOWN_FLAG = os.path.join(FAST, "shutdown.flag")
 NAND_RELOAD = os.path.join(FAST, "nandreload.req")
 NAND_RELOAD_DONE = os.path.join(FAST, "nandreload.done")
@@ -230,6 +232,36 @@ def push(cmd):
     with lock:
         with open(CTL, "a") as f:
             f.write(cmd + "\n")
+
+
+def hold_on():
+    """机身侧面 HOLD 拨动开关的真实位置：模型按 bank0 +0x00C bit9 电平写出（1=锁定）"""
+    try:
+        with open(HOLD_STATE) as f:
+            return f.read().strip() == "1"
+    except OSError:
+        return False
+
+
+def hold_set(on):
+    """只驱动硬件输入线；「按键屏幕已锁定」与忽略输入全部由固件自己完成，前端不拦截"""
+    want = 1 if on else 0
+    alive = state["proc"] is not None and state["proc"].poll() is None
+    if alive:
+        push("hold %d" % want)
+        t0 = time.time()
+        while time.time() - t0 < 1.5:
+            if hold_on() == bool(want):
+                return True
+            time.sleep(0.02)
+    # 关机态下拨动开关是物理件：记下位置，下次开机经 HJX_HOLD 交给模型
+    try:
+        with open(HOLD_STATE + ".tmp", "w") as f:
+            f.write("%d\n" % want)
+        os.replace(HOLD_STATE + ".tmp", HOLD_STATE)
+    except OSError:
+        pass
+    return True
 
 
 def wait_ok(timeout=3.0):
@@ -641,6 +673,7 @@ def _start_qemu_locked():
     env["HJX_LOWCOPY"] = "0x400"
     env["HJX_TICK_BIT"] = "9"
     env["HJX_TICK_BIT2"] = "24"      # 矩阵键最长按住节拍数：模型会自动"按住到被扫描读走再松"
+    env["HJX_HOLD"] = "1" if hold_on() else "0"   # 机身侧面 HOLD 拨动开关位置（重启/开机保持真实拨动状态）
     # 不再启用 GPIO 全量日志（前端改读 backlight.state 等状态文件）；也清掉继承来的调试变量
     env.pop("HJX_GPIOLOG", None)
     lib = os.path.join(HERE, "bin", "lib")
@@ -1873,6 +1906,9 @@ INDEX = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
  .sw input:checked+.track{background:#1f6f43}
  .sw input:checked+.track:after{left:18px;background:#eaf7f0}
  .sw b{color:#7fe0a8;font-weight:600}
+ /* HOLD 与 USB 同为机身拨动开关形态，锁定时用琥珀色区分 */
+ #bholdsw input:checked+.track{background:#8a5a1f}
+ #bholdsw input:checked+.track:after{background:#fff4e0}
  /* 优盘管理：未插线时灰色不可按；插线后可点开/关文件管理弹窗（关窗不拔线） */
  #busb:disabled{opacity:.45;cursor:not-allowed;background:#121b22;border-color:#22323f;color:#647884;box-shadow:none}
  #busb:not(:disabled){color:#7fe0a8;border-color:#2c8a58}
@@ -1899,9 +1935,12 @@ INDEX = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
  /* 键盘灯：仅表示模型里固件 GPIO 引脚 0x17 输出的真实灯态，只有真机这 7 个按键泛蓝光 */
  #pad button.klit{background:#163f61;border-color:#4aa3e0;color:#eaf7ff;
    box-shadow:0 0 10px rgba(74,163,224,.75),inset 0 0 8px rgba(90,180,255,.35)}
- #toprow{flex-wrap:nowrap;gap:6px}
- #toprow button{width:48px;padding:7px 0}
- #toprow .sw{padding:6px 9px}
+ #toprow{flex-wrap:nowrap;gap:4px}
+ #toprow button{width:42px;padding:7px 0}
+ #toprow .sw{padding:6px 5px;gap:4px;font-size:11px}
+ #toprow .track{width:30px;height:16px}
+ #toprow .track:after{width:12px;height:12px}
+ #toprow .sw input:checked+.track:after{left:16px}
  #keys{position:relative;padding-top:8px;gap:6px}
  #usbmask{position:fixed;inset:0;background:rgba(6,10,14,.92);display:none;align-items:center;justify-content:center;z-index:9}
  #usbmask.on{display:flex}
@@ -1921,6 +1960,9 @@ INDEX = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
   <button id="brb" title="强制重启：杀掉 QEMU 进程再拉起">重启</button>
   <label class="sw" title="相当于把 USB 数据线插到电脑上；线插着且设备进到“工具→U 盘”页，才会把盘交给电脑">
     <input type="checkbox" id="bcab"><span class="track"></span><span>USB</span>
+  </label>
+  <label class="sw" id="bholdsw" title="机身侧面 HOLD 拨动开关：打开后由固件显示“按键屏幕已锁定”并忽略触屏与按键">
+    <input type="checkbox" id="bhold"><span class="track"></span><span>HOLD</span>
   </label>
   <button id="busb" disabled title="插上 USB 线后才能打开文件管理弹窗；关闭弹窗不会拔线">U盘</button>
 </div>
@@ -2023,6 +2065,14 @@ INDEX = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
     }).catch(function(){});
   }
   setInterval(poll,1000); poll();
+  /* 机身 HOLD 拨动开关：只发硬件输入线命令，锁定与输入屏蔽全由固件完成，前端绝不拦截点击/按键 */
+  var bhold=document.getElementById('bhold'), lastHold=false, holdBusy=false;
+  bhold.onchange=function(){
+    holdBusy=true;
+    req('/hold?on='+(bhold.checked?1:0),{method:'POST'},60000).then(function(r){return r.json()})
+      .then(function(j){ holdBusy=false; bhold.checked=!!j.on; lastHold=!!j.on; bumpFrames(8); })
+      .catch(function(){ holdBusy=false; bhold.checked=lastHold; });
+  };
   busb.onclick=function(){
     if(busb.disabled || busy) return; busy=true;
     req('/usb/open',{method:'POST'},60000).then(function(r){return r.json()}).then(function(j){
@@ -2424,6 +2474,12 @@ setInterval(function(){fetch('/status',{cache:'no-store'}).then(function(r){retu
         ictx.fillStyle='#fff'; ictx.fillRect(0,0,im.width,im.height);
         RAW_IMG=null; RAW_U32=null; NEEDFULL=true; VIDEOON=false;
       }catch(e){}
+    }
+    var bh=document.getElementById('bhold');
+    if(bh && !holdBusy && bh.checked!==!!j.hold){
+      bh.checked=!!j.hold; lastHold=!!j.hold;
+      /* 锁定提示由固件绘制；状态翻转时主动全刷，保证高 RTT 下也立刻看到提示框 */
+      VIEWGEN++; NEEDFULL=true; RAW_IMG=null; RAW_U32=null; bumpFrames(8);
     }
     wasOff=!!j.off;
   }).catch(function(){});},1500);
@@ -2899,10 +2955,11 @@ class H(BaseHTTPRequestHandler):
                               "application/json")
         if u.path == "/status":
             alive = state["proc"] is not None and state["proc"].poll() is None
-            return self._send(b'{"alive":%s,"off":%s,"auto":%s}' % (
+            return self._send(b'{"alive":%s,"off":%s,"auto":%s,"hold":%s}' % (
                 b"true" if alive else b"false",
                 b"true" if pwr["off"] else b"false",
-                b"true" if pwr["auto"] else b"false"), "application/json")
+                b"true" if pwr["auto"] else b"false",
+                b"true" if hold_on() else b"false"), "application/json")
         if u.path == "/audio":
             if pwr["off"] or state["proc"] is None or state["proc"].poll() is not None:
                 # 断电态无音频源：明确报 active=0 + seq=-1，前端据此停掉已排程的残留声音
@@ -3096,6 +3153,12 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/usb/leave":
             msg = usb_unplug()
             return self._send(msg.encode("utf-8"), "text/plain; charset=utf-8")
+        if u.path == "/hold":
+            on = q.get("on", ["0"])[0] in ("1", "true", "on")
+            ok = hold_set(on)
+            print("[hold] 拨动开关 %s -> 固件报告 %s" % ("开" if on else "关", "锁定" if hold_on() else "解锁"))
+            return self._send(json.dumps({"on": hold_on(), "ok": ok}).encode(),
+                              "application/json")
         if u.path == "/reboot":
             print("强制重启 QEMU")
             reboot_qemu()

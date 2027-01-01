@@ -111,3 +111,10 @@ ttl  = *(u32)(desc + 0x60)       // 标题 C 字符串（MP3=0x0033504D "MP3"）
 - 窗口视频框：固件 MP4 播放器外沿深灰 1px 描边 `x=14/226`、`y=73/232`，黑底内区实测 `(15,74)-(225,231)` = 211x158（近似 4:3）。`mvr_set_window_rect()` 与 `hlv_composite()` 的 MP4 cport 分支统一铺满 `(15,74,211x158)`，所有片源（含 352x272 等略窄片源）按框铺满输出，既不按源比例缩进多留约 5px 黑边，也不在黑底内区四周留 1~2px 细黑边；产品信息 cport 仍对齐 `(11,86,218x154)`。`run.py::vid_export_loop()` 的窗口预解码默认/上限同步为 211x158，全屏仍 320x240。片源画面自带的信箱黑边（如 `[预置]心有大未来.avi` 原始 320x240 内画面仅 y=24..199、下黑边 40px，或文档动画帧的黑底）属于视频像素本身，真机同样显示，不做裁剪或拉伸伪造。
 - 帧缓存复用：`run.py::_rgb_cache_find()` 查 `work/vidcache/` 下 `<prefix>_<size>_<w>x<h>.rgb`（兼容旧 `<prefix>_<slot>_<w>x<h>.rgb` + 同 slot `FAST/<src>_<slot>.avi` 大小核对），命中完整帧数即直接写 `vid.ok`/`fs_vid.ok`，免 ffmpeg 重解码约 950MB。
 - 主动推帧：视频帧推进时模型置 `ak_auto_shot_dirty`，`ak_tick_cb` 同拍 `ak_fb_snapshot` + `ak_shot_publish` 到 `frame.shm`（seqlock）；`hlv.state=1` 时 `run.py::grab_raw()` 直读 shm 免发 `shot` 排队，`/frame` 视频态跳过脏带直发无损 PNG。
+
+## 10. 机身侧面 HOLD 拨动开关（2027-01-01）
+
+- 板级输入：GPIO bank0 `+0x00C`（MMIO `0x20090000 + 0x00C = 0x2009000C`）**bit9 = `0x200`** 为 HOLD 拨动开关电平；高电平=打开锁定，低电平=关闭解锁。与 bit10（电源检测 `HJX_PWRDET`）、bit11（USB/开机键检测）并列，互不混淆。
+- 实证：开机 env `HJX_GPIO_IN=0xFFFFF3FF` 会锁屏，正是其中 bit9=1 所致；动态仅置 bit9 即弹出固件真实提示框「  按键屏幕已锁定  」（GBK 串 `0x3024B707`，系统提示表 `0x302A1C44` 的第 2 项），随后触屏与实体键全被固件忽略；清回 0 提示消失、输入恢复。提示框由固件在打开约 5 秒后自行关闭，但锁定态持续。
+- 相关固件地址：`Key HOLD\n` 字符串 `0x3013DECC`，处理函数 `0x3013DEA8`（`ldr r1,[pc,#-0x6d8]` 从池 `0x3013D7D8` 取 `0x303445E0`，写 `[r1+8]`）；`Key Power\n` 在 `0x3013DE9C`，`0x3013DE64` 写 `[r1+0xC]`。实际动态输入屏蔽走 `+0x00C bit9` 电平检测，不依赖单独 poke `0x303445E8`。
+- 模型接口：`HJX_HOLD=1` 开机即锁定（物理开关位置保持）；ctl `hold 0/1` 实时驱动输入线并原子写 `HJX_CTLOUT/hold.state`（前端只读此文件回显开关，绝不前端拦截输入）；`run.py` `/status` 的 `hold` 字段与 POST `/hold?on=0|1`。

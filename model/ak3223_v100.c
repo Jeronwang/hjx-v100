@@ -445,6 +445,30 @@ static FILE *ak_pin_fp;
 /* USB 线是否插在电脑上（ctl usb 1/0）：真机上就是 VBUS/D+ 检测脚 bank0 +0x00C bit11 的电平 */
 static int ak_usb_conn;
 static unsigned long long ak_pin11_hits;
+/* 机身侧面 HOLD 拨动开关：真机是板级拨动开关接到 bank0 +0x00C bit9，
+ * 拨到"锁定"时该输入脚为高电平，固件自己弹出「按键屏幕已锁定」并忽略触屏/实体键。
+ * 模型只驱动这根硬件输入线，不做任何前端输入拦截。ctl hold 0/1 实时改变电平。 */
+static int ak_hold_on = -1;
+static void ak_hold_report(void)
+{
+    const char *od = ak_env("HJX_CTLOUT");
+    if (od && *od) {
+        char pp[600], tp[620];
+        FILE *f;
+        snprintf(pp, sizeof(pp), "%s/hold.state", od);
+        snprintf(tp, sizeof(tp), "%s/hold.state.tmp", od);
+        f = fopen(tp, "w");
+        if (f) { fputs(ak_hold_on ? "1\n" : "0\n", f); fclose(f); rename(tp, pp); }
+    }
+}
+static void ak_hold_sync(void)
+{
+    if (ak_hold_on < 0) {
+        const char *h = ak_env("HJX_HOLD");
+        ak_hold_on = (h && (h[0] == '1' || h[0] == 'y' || h[0] == 'Y')) ? 1 : 0;
+        ak_hold_report();
+    }
+}
 static uint64_t ak_gpio_read(void *opaque, hwaddr off, unsigned size)
 {
     {
@@ -559,13 +583,19 @@ static uint64_t ak_gpio_read(void *opaque, hwaddr off, unsigned size)
         }
         if (hi) v |= (1u << 10);
         if (ak_usb_conn) v |= (1u << 11);   /* USB 线插在电脑上：检测脚为高 */
+        /* HOLD 拨动开关：bank0 +0x00C bit9 高电平=机身侧面锁屏开关打开。
+         * 实证：仅置 bit9(0x200) 即弹出固件真实提示「按键屏幕已锁定」并忽略触屏/实体键；
+         * 清回 0 后提示消失、输入恢复。HJX_HOLD=1 可让开机时即为锁定态。 */
+        ak_hold_sync();
+        if (ak_hold_on) v |= (1u << 9);
     }
     {   /* 引脚 0x0B（bank0 bit11）：0x30069650 这个取引脚函数在 0x3009D538 处是“等到它变高才继续”，
          * 即真机上该脚在启动过程中必为高（否则任何机器都起不来）→ 按板级引脚输入默认置高。
          * HJX_GPIO_PIN2=0 可关掉，用于反向验证。 */
         const char *qi = ak_env("HJX_GPIO_IN");
-    if ((off & 0xfff) == 0x00c && size == 4 && qi && *qi)
-        v |= (uint32_t)strtoul(qi, NULL, 0);
+        uint32_t mask = qi ? (uint32_t)strtoul(qi, NULL, 0) : 0;
+        if ((off & 0xfff) == 0x00c && size == 4 && mask)
+            v |= mask;
     const char *q2 = ak_env("HJX_GPIO_PIN2");
         if ((off & 0xfff) == 0x00c && size == 4 && !(q2 && *q2 == '0')) {
             /* 4.0 实测：0x3009F434 是个"等引脚 0x0B 变高 → 再去等它变低"的开机键等待环。
@@ -2009,6 +2039,13 @@ static void ak_tick_cb(void *opaque)
                                     (unsigned long long)ak_nand_pages,
                                     (unsigned long long)ak_nand_bytes);
                         }
+                    } else if (strncmp(line, "hold", 4) == 0 &&
+                               (line[4] == 0 || line[4] == ' ')) {
+                        ak_hold_sync();
+                        ak_hold_on = atoi(line + 4) ? 1 : 0;
+                        ak_hold_report();
+                        fprintf(stderr, "[ctl] HOLD 拨动开关 %s（bank0 +0x00C bit9=%d）\n",
+                                ak_hold_on ? "打开（锁定）" : "关闭（解锁）", ak_hold_on);
                     } else if (strcmp(line, "pwdown") == 0) {
                         ak_ctl_pw_hold = 1;
                         fprintf(stderr, "[ctl] 电源键按住\n");
