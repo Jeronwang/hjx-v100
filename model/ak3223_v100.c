@@ -1599,6 +1599,11 @@ static void ak_logring_dump(const char *tag)
 }
 static void ak_halt_trace(const char *why, uint32_t val, CPUARMState *e)
 {
+    /* 同样的致命入口/断电调用点可能被固件反复命中；诊断 dump 限流，
+     * 否则 qemu.err 会在关机等待期间被 [haltlog] 反复刷到数 MB。 */
+    static int ak_halt_dumps = 0;
+    if (ak_halt_dumps >= 3) return;
+    ak_halt_dumps++;
     CPUState *cs = qemu_get_cpu(0);
     fprintf(stderr, "[halt] %s t=%lld val=%08x pc=%08x r0=%08x r1=%08x r2=%08x r3=%08x lr=%08x sp=%08x cpsr=%08x\n",
             why, (long long)qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL), val, e->regs[15],
@@ -1672,6 +1677,7 @@ static void ak_tick_cb(void *opaque)
     {
         static int sd_hits;
         static int sd_en = -1;
+        static int sd_reported = 0;
         if (sd_en < 0) {
             const char *e = ak_env("HJX_SHUTDET");
             sd_en = !(e && *e == '0');
@@ -1681,11 +1687,18 @@ static void ak_tick_cb(void *opaque)
             /* 只认真正的"断电死等"：0x3015bb0c 是一条 `b 0x3015bb0c` 自跳。
                原来是整段 0x3015bb00..0x3015bb40，把紧随其后的取引脚函数 0x3015bb10
                也圈进去了 —— 固件正常轮询引脚时 PC 常驻这一段（比如开机等某个引脚），
-               于是被误判成"自动关机"，表现为刚进桌面就自己断电。 */
+               于是被误判成"自动关机"，表现为刚进桌面就自己断电。
+               续七十一：固件在这条自跳与取引脚函数之间反复进出，每次重新累计 200 拍
+               都会把 24 条固件日志再 dump 一遍（线上曾刷出 3178 次、5.5MB qemu.err）。
+               本次断电只报告/dump 一次；shutdown.flag 持续写供前端巡检兜底。 */
             if (pc0 == 0x3015bb0cu) {
-                if (++sd_hits == 200) {
-                    fprintf(stderr, "[pwr] 固件进入关机等待（自动关机），通知前端断电\n");
-                    ak_logring_dump("shutdown-detect");
+                if (sd_hits < 200) sd_hits++;
+                if (sd_hits == 200) {
+                    if (!sd_reported) {
+                        sd_reported = 1;
+                        fprintf(stderr, "[pwr] 固件进入关机等待（自动关机），通知前端断电\n");
+                        ak_logring_dump("shutdown-detect");
+                    }
                     if (e_od && *e_od) {
                         char sp[600];
                         snprintf(sp, sizeof(sp), "%s/shutdown.flag", e_od);

@@ -502,24 +502,34 @@ def black_screen():
 
 def watch_shutdown():
     """固件自己按设置"自动关机"（默认闲置 3 分钟）走到断电等待时，模型会写下 shutdown.flag。
-    真机这时 PMU 直接切电、屏幕黑掉；这里照做，否则画面会永远停在最后一帧，看起来像卡死。"""
+    真机这时 PMU 直接切电、屏幕黑掉；这里照做，否则画面会永远停在最后一帧，看起来像卡死。
+    同时做关机态一致性巡检：pwr.off 为真却还有本进程派生的 QEMU 在跑，说明断电漏了
+    （线上实测曾残留 75.6% CPU + 3178 次 shutdown-detect 重复 dump），必须补杀。"""
     while True:
-        time.sleep(1.2)
-        if os.path.exists(SD_FLAG):
-            try:
-                os.unlink(SD_FLAG)
-            except OSError:
-                pass
-            if not pwr["off"]:
-                pwr["auto"] = True
-                print("[pwr] 固件自动关机 → 按真机断电")
+        try:
+            time.sleep(1.0)
+            if os.path.exists(SD_FLAG):
+                try:
+                    os.unlink(SD_FLAG)
+                except OSError:
+                    pass
+                if not pwr["off"]:
+                    pwr["auto"] = True
+                    print("[pwr] 固件自动关机 → 按真机断电", flush=True)
+                    power_off()
+            if pwr["off"] and _find_qemu_children():
+                print("[pwr] 关机态发现残留 QEMU → 按真机 PMU 补断电", flush=True)
                 power_off()
+        except BaseException as e:
+            # 巡检线程绝不能静默退出，否则固件自动关机再也不会断电
+            print("[pwr] watch_shutdown 异常（继续巡检）：%r" % (e,), flush=True)
 
 
 def power_off():
-    """长按电源键 = 真机 PMU 断电。
+    """长按电源键 / 固件自动关机 = 真机 PMU 断电。
     实测固件运行期并不轮询电源键引脚（按住 10 秒画面毫无反应），真机的"长按关机"由电源管理芯片完成，
-    所以这里按硬件断电建模：先置关机态、再停 VM。已写入 NAND 的数据在 commit 时就 fwrite 落盘了，不受影响。"""
+    所以这里按硬件断电建模：先置关机态、再把本进程派生的 QEMU 全部收干净。
+    已写入 NAND 的数据在 commit 时就 fwrite 落盘了，不受影响。"""
     usb_state["on"] = False
     usb_state["hits"] = 0
     # PMU 断电后上一会话的 PCM 残流必须清掉：否则关机后 /audio 仍报 X-Au-Active: 1，
@@ -529,6 +539,8 @@ def power_off():
             pass
         with open(PCM_STATE, "w") as f:
             f.write("0 0 120\n")
+        if os.path.exists(SD_FLAG):
+            os.unlink(SD_FLAG)
     except OSError:
         pass
     with lock:
@@ -536,12 +548,31 @@ def power_off():
         pwr["off_dirty"] = True   # 关机黑屏必须作为一次画面变化推给高 RTT 前端
         p = state.get("proc")
         if p is not None and p.poll() is None:
-            p.terminate()
+            # 若 QEMU 正被 U 盘导出冻结（SIGSTOP），SIGTERM 不会立即生效，先 SIGCONT
             try:
-                p.wait(timeout=3)
+                os.kill(p.pid, signal.SIGCONT)
+            except OSError:
+                pass
+            try:
+                p.terminate()
+            except OSError:
+                pass
+            try:
+                p.wait(timeout=1.5)
             except subprocess.TimeoutExpired:
-                p.kill()
-    print("[pwr] 长按断电（关机）")
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+                try:
+                    p.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    pass
+        state["proc"] = None
+    # 双保险：按 /proc 父子关系扫掉一切残留 QEMU（含 Popen 对象失配、SIGSTOP 冻结态），
+    # 保证 PMU 断电后 CPU 占用归零、固件死循环不再重复 dump haltlog。
+    _kill_qemu_children()
+    print("[pwr] 长按断电（关机）", flush=True)
 
 
 def power_on():
@@ -568,11 +599,21 @@ def reboot_qemu():
         pwr["off_dirty"] = True
         p = state.get("proc")
         if p is not None and p.poll() is None:
+            try:
+                os.kill(p.pid, signal.SIGCONT)
+            except OSError:
+                pass
             p.terminate()
             try:
-                p.wait(timeout=3)
+                p.wait(timeout=1.5)
             except subprocess.TimeoutExpired:
                 p.kill()
+                try:
+                    p.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    pass
+    _kill_qemu_children()
+    state["proc"] = None
     for f in (CTL, NOW_OK):
         try:
             os.unlink(f)
@@ -582,20 +623,17 @@ def reboot_qemu():
     return start_qemu()
 
 
-def _kill_stray_qemu():
-    """单实例护栏：一个模拟器只能有一个 QEMU。
-    以前 U 盘模式是"杀掉 VM 再拉一个"，一旦有并发/漏 wait，就会在同一台机器上叠出
-    多个实例，抢同一份 v100_nand.bin（互相覆盖卷内容）、把内存和 swap 吃满、把
-    前端线程卡在取帧锁上。这里在每次拉起前把本进程遗留的 QEMU 子进程收干净。"""
-    p = state.get("proc")
-    keep = p.pid if (p is not None and p.poll() is None) else None
+def _find_qemu_children():
+    """列出本进程派生的所有活着的 qemu-system-arm 子进程（看 /proc 而不是只信 state['proc']）。
+    真机断电后不可能还有 CPU 在跑；只信 Popen 对象会在 Popen 失配或 SIGSTOP 时漏掉残留。"""
     me = os.getpid()
+    out = []
     try:
         pids = [int(x) for x in os.listdir("/proc") if x.isdigit()]
     except OSError:
-        return
+        return out
     for pid in pids:
-        if pid == keep:
+        if pid == me:
             continue
         try:
             ppid = int(open("/proc/%d/stat" % pid).read().split(")")[-1].split()[1])
@@ -605,11 +643,47 @@ def _kill_stray_qemu():
         except (OSError, IndexError, ValueError):
             continue
         if "qemu-system-arm" in cmd:
-            print("[guard] 收掉遗留的 QEMU 子进程 %d" % pid)
+            out.append(pid)
+    return out
+
+
+def _kill_qemu_children(keep_pid=None):
+    """把本进程派生的 QEMU 子进程彻底收掉（不含 keep_pid）。
+    SIGSTOP 冻结态的进程不处理 SIGTERM，所以先补 SIGCONT，再 SIGTERM，超时 SIGKILL。"""
+    victims = [p for p in _find_qemu_children() if p != keep_pid]
+    if not victims:
+        return 0
+    for pid in victims:
+        for sig in (signal.SIGCONT, signal.SIGTERM):
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+    deadline = time.time() + 1.5
+    while time.time() < deadline:
+        if not any(os.path.exists("/proc/%d" % p) for p in victims):
+            break
+        time.sleep(0.05)
+    for pid in victims:
+        if os.path.exists("/proc/%d" % pid):
+            print("[guard] SIGTERM 未退出，强杀 QEMU 子进程 %d" % pid, flush=True)
             try:
                 os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
+    return len(victims)
+
+
+def _kill_stray_qemu():
+    """单实例护栏：一个模拟器只能有一个 QEMU。
+    以前 U 盘模式是"杀掉 VM 再拉一个"，一旦有并发/漏 wait，就会在同一台机器上叠出
+    多个实例，抢同一份 v100_nand.bin（互相覆盖卷内容）、把内存和 swap 吃满、把
+    前端线程卡在取帧锁上。这里在每次拉起前把本进程遗留的 QEMU 子进程收干净。"""
+    p = state.get("proc")
+    keep = p.pid if (p is not None and p.poll() is None) else None
+    n = _kill_qemu_children(keep_pid=keep)
+    if n:
+        print("[guard] 收掉遗留的 QEMU 子进程 %d 个" % n, flush=True)
 
 
 def start_qemu():
@@ -722,6 +796,13 @@ PAGE = PAGE_DATA + SPARE
 USB_VOL_BASE = 0xc600000
 
 
+class VolError(Exception):
+    """C: 卷镜像损坏或写回失败。
+    以前这里用 raise SystemExit：它继承 BaseException，usb_watch/usb_idle_watch 的
+    except Exception 捕不到，线程会静默退出；若恰在 _freeze(True) 之后触发，
+    _freeze(False) 也被跳过，QEMU 永久 SIGSTOP、/frame 持续 503。"""
+
+
 class Vol:
     """按 FAT32 语义读 C: 卷；写入先落在内存，最后 commit 回 NAND 镜像。"""
 
@@ -729,9 +810,13 @@ class Vol:
         self.path = img_path
         self.f = open(img_path, 'r+b' if writable else 'rb')
         self.dirty = {}          # page_no -> bytearray(2048)
-        bs = self.read(0, 512)
-        if bs[510:512] != b'\x55\xaa':
-            raise SystemExit('卷首不是 FAT 引导扇区（0x55AA 缺失）')
+        try:
+            bs = self.read(0, 512)
+            if bs[510:512] != b'\x55\xaa':
+                raise VolError('卷首不是 FAT 引导扇区（0x55AA 缺失）')
+        except BaseException:
+            self.f.close()
+            raise
         self.bps = struct.unpack('<H', bs[11:13])[0]
         self.spc = bs[13]
         self.rsvd = struct.unpack('<H', bs[14:16])[0]
@@ -760,7 +845,7 @@ class Vol:
                 self.f.seek(USB_VOL_BASE + pg * PAGE + o)
                 b = self.f.read(take)
                 if len(b) < take:
-                    raise SystemExit('镜像被截断：page %d' % pg)
+                    raise VolError('镜像被截断：page %d' % pg)
                 out += b
             off += take
             n -= take
@@ -1013,7 +1098,7 @@ class Vol:
                 if len(free) == need:
                     break
         if len(free) < need:
-            raise SystemExit('卷满：需要 %d 簇，只有 %d 簇空闲' % (need, len(free)))
+            raise VolError('卷满：需要 %d 簇，只有 %d 簇空闲' % (need, len(free)))
         for i, c in enumerate(free):
             self._fat_put(c, free[i + 1] if i + 1 < len(free) else 0x0fffffff)
         return free
@@ -1073,7 +1158,7 @@ class Vol:
                 cand = key
                 break
         if cand is None:
-            raise SystemExit('短名用尽：%s' % name)
+            raise VolError('短名用尽：%s' % name)
         used.add(cand.upper())
         return cand
 
@@ -1088,7 +1173,7 @@ class Vol:
         u = name.encode('utf-16-le')
         chars = [u[i:i + 2] for i in range(0, len(u), 2)]
         if len(chars) > 13 * 20:
-            raise SystemExit('文件名过长：%s' % name)
+            raise VolError('文件名过长：%s' % name)
         ck = self._lfn_checksum(sfn11)
         groups = [chars[i:i + 13] for i in range(0, len(chars), 13)]
         out = []
@@ -1554,8 +1639,9 @@ def usb_idle_watch():
                 n = usb_sync(delete_missing=False, why="空闲文件夹改动")
                 if n:
                     _request_nand_reload(timeout=2.0, why="空闲补同步后")
-        except Exception as e:
-            ulog("空闲补同步出错：%r" % (e,))
+        except BaseException as e:
+            # 同上：空闲补同步线程也必须永不静默退出
+            ulog("空闲补同步出错（继续巡检）：%r" % (e,))
 
 
 # ---- U 盘面板（云服务器/手机上用，替代"弹本地文件夹"）----
@@ -1709,12 +1795,20 @@ def _transfer_start():
     # 固件仍在自己那套状态机里跑（所以它能看到插线/拔线的电平变化并去做重挂载）。
     # 以前整段会话都冻着，固件既看不到"已连接"的跳变、也看不到"拔线"的跳变，
     # 于是它 RAM 里的目录缓存永远不刷新——这才是"拔线后看不见新文件"的根。
+    # 无论导出成功、VolError 还是任何异常，都必须在 finally 里解冻；
+    # 早先 freeze 之后只有 except Exception 且 _freeze(False) 写在 try 外，
+    # 一旦 Vol 抛 SystemExit（BaseException）就会把 QEMU 永久 SIGSTOP。
     _freeze(True)
     try:
         usb_export()
-    except Exception as e:
-        print("[usb] 导出卷失败：%s" % e)
-    _freeze(False)
+    except BaseException as e:
+        msg = "导出 C: 卷失败：%s" % e
+        print("[usb] " + msg, flush=True)
+        ulog(msg)
+        usb_state["msg"] = msg
+        return msg
+    finally:
+        _freeze(False)
     note = os.path.join(WORK, "U盘说明.txt")
     try:
         with open(note, "w", encoding="gbk") as f:
@@ -1776,13 +1870,15 @@ def _usb_unplug():
         ulog("注意：这次没有接管过存储（on=False），卷没有写回——"
              "如果此时往 usbdisk 拷过文件，那些文件不会进设备（空闲补同步会兜住，最多 1.5 秒后写回）")
     if usb_state["on"]:
+        # 与 _transfer_start() 同理：写回路径的任何异常都不能把 QEMU 留在 SIGSTOP。
         _freeze(True)          # 写回期间不让固件碰 NAND（宿主改镜像的同一瞬间它可能在写）
         try:
             n = usb_sync()
-        except Exception as e:
-            print("[usb] 写回失败：%s" % e)
+        except BaseException as e:
+            print("[usb] 写回失败：%s" % e, flush=True)
             ulog("写回失败：%s" % e)
-        _freeze(False)
+        finally:
+            _freeze(False)
         # 让模型重新装载卷（有 NP01 补丁就只贴那几页，否则整盘重读），
         # 保证之后真正读盘的路径拿到宿主刚写回的内容。必须解冻后模型才会处理请求
         # （SIGSTOP 期间进程是停的），这里等它回 done 标记；拿不到会再用 ctl 兜一次。
@@ -1875,8 +1971,10 @@ def usb_watch():
                 usb_state["armed"] = False      # 一次连接只认一次，避免状态粘住
                 print("[usb] 线已插上且设备进入 U 盘页 → 导出卷（rate=%d conn=%d）" % (rate, conn))
                 transfer_start()
-        except Exception as e:
-            print("[usbwatch] %s" % e)
+        except BaseException as e:
+            # 绝不让监视线程因 BaseException（SystemExit/KeyboardInterrupt 等）静默退出：
+            # 以前 usb_watch 只捕 Exception，Vol 抛 SystemExit 时线程直接死掉。
+            print("[usbwatch] 继续巡检：%r" % (e,), flush=True)
 
 
 INDEX = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">

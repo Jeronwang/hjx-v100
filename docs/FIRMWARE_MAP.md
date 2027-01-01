@@ -118,3 +118,9 @@ ttl  = *(u32)(desc + 0x60)       // 标题 C 字符串（MP3=0x0033504D "MP3"）
 - 实证：开机 env `HJX_GPIO_IN=0xFFFFF3FF` 会锁屏，正是其中 bit9=1 所致；动态仅置 bit9 即弹出固件真实提示框「  按键屏幕已锁定  」（GBK 串 `0x3024B707`，系统提示表 `0x302A1C44` 的第 2 项），随后触屏与实体键全被固件忽略；清回 0 提示消失、输入恢复。提示框由固件在打开约 5 秒后自行关闭，但锁定态持续。
 - 相关固件地址：`Key HOLD\n` 字符串 `0x3013DECC`，处理函数 `0x3013DEA8`（`ldr r1,[pc,#-0x6d8]` 从池 `0x3013D7D8` 取 `0x303445E0`，写 `[r1+8]`）；`Key Power\n` 在 `0x3013DE9C`，`0x3013DE64` 写 `[r1+0xC]`。实际动态输入屏蔽走 `+0x00C bit9` 电平检测，不依赖单独 poke `0x303445E8`。
 - 模型接口：`HJX_HOLD=1` 开机即锁定（物理开关位置保持）；ctl `hold 0/1` 实时驱动输入线并原子写 `HJX_CTLOUT/hold.state`（前端只读此文件回显开关，绝不前端拦截输入）；`run.py` `/status` 的 `hold` 字段与 POST `/hold?on=0|1`。
+
+## 11. 固件自动关机、断电巡检与 U 盘卷异常（2027-01-01）
+
+- 断电死等判据：固件 PC `0x3015BB0C` 的 `b 0x3015BB0C` 自跳连续 200 拍（5ms×200=1s）即认为 PMU 已断电；模型写 `HJX_CTLOUT/shutdown.flag` 通知前端。`sd_reported` 锁存保证本次断电只打印 `[pwr]` 并 `ak_logring_dump("shutdown-detect")` 一次（shutdown.flag 持续写供前端巡检），`ak_halt_trace()` 总 dump 上限 3 次，防止 `qemu.err` 被重复 `[haltlog]` 刷爆。
+- 前端断电回收：`HJX_V100_FAST=/run/hjx-v100-work`（systemd drop-in），`SHUTDOWN_FLAG` 与模型共用；`power_off()` 先 `SIGCONT` 解除可能的 U 盘冻结，再 `p.terminate()/p.wait(1.5)/p.kill()`，清 `state["proc"]=None`，并调用 `_find_qemu_children()`/`_kill_qemu_children()` 按 `/proc` 父子关系扫净 QEMU；`watch_shutdown()` 1 秒巡检在 `pwr.off` 为真且仍有 QEMU 子进程时补断电。
+- U 盘卷异常语义：`run.py::VolError(Exception)` 替换原 `SystemExit`（5 处：引导扇区、截断、卷满、短名、长名）；`_transfer_start()`/`_usb_unplug()` 的 `_freeze(False)` 位于 `finally`，任何异常都不会把 QEMU 留在 `SIGSTOP`；`usb_watch()`/`usb_idle_watch()` 捕 `BaseException` 后继续巡检。
